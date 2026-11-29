@@ -1,0 +1,33 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "NBA Street Vol. 2",
+  "wikidata": "Q3284320",
+  "system": "Xbox",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "serial": "EA-039",
+    "sha1": "f9767a8923c0e7a024e8cfa4d92c06e689f58782"
+  },
+  "project": "Gamebreaker",
+  "status": "released",
+  "targets": ["Windows"],
+  "toolchain": "Xboxrecomp",
+  "approach": "Static recompilation of the Xbox executable to C, with a Direct3D 11 renderer, built on the player's PC from their own disc.",
+  "maintainers": [
+    { "name": "GamebreakerDev", "link": "https://github.com/GamebreakerDev" }
+  ],
+  "links": [
+    { "label": "Known issues", "url": "https://github.com/GamebreakerDev/Gamebreaker/blob/main/docs/KNOWN-ISSUES.md" },
+    { "label": "Using mods", "url": "https://github.com/GamebreakerDev/Gamebreaker/blob/main/docs/MODS.md" },
+    { "label": "Making a mod", "url": "https://github.com/GamebreakerDev/Gamebreaker/blob/main/docs/MODDING.md" }
+  ],
+  "help": [
+    "Testing on AMD and Intel graphics",
+    "Testing on Windows 10",
+    "Testing with non-US keyboards",
+    "Bug reports with the game's log attached",
+    "Mods"
+  ],
+  "notes": "Plays from boot to the end of a match in every mode. A launcher builds the game from your own disc and keeps it updated. Widescreen up to 32:9, higher resolutions, anti-aliasing, controllers and keyboard, the game's cheats, and mods. 120 frames a second is experimental. The SHA-1 is of default.xbe on the USA disc."
+}
