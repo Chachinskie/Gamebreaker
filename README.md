@@ -14,7 +14,7 @@ compiles it on your PC, from your own disc.
 Xbox release.
 
 <p align="center">
-  <a href="https://github.com/GamebreakerDev/Gamebreaker/releases/download/v0.1.3/Gamebreaker-0.1.3.zip"><img src="docs/art/download.svg" alt="Download Gamebreaker 0.1.3 (zip)" width="220"></a>
+  <a href="https://github.com/GamebreakerDev/Gamebreaker/releases/download/v0.2.0/Gamebreaker-0.2.0.zip"><img src="docs/art/download.svg" alt="Download Gamebreaker 0.2.0 (zip)" width="220"></a>
 </p>
 
 <p align="center">
@@ -29,9 +29,19 @@ Xbox release.
 
 ## Install
 
-You need 64-bit Windows 10 (version 1809 or later) or Windows 11, a Direct3D 11
-graphics card, 4.6 GB of free disk space, an internet connection for setup, and a
-dump of your own disc as an `.iso` or an extracted folder.
+You need a dump of your own disc as an `.iso` or an extracted folder, an internet
+connection for setup, and a PC that meets the minimum below.
+
+|  | Minimum | Recommended |
+|---|---|---|
+| Windows | 10 (version 1809 or later) or 11, 64-bit | 11, 64-bit |
+| Processor | 4 cores, about a Ryzen 5 3600 or Core i5-8400 | About a Ryzen 5 5600 or Core i5-12400, or newer |
+| Graphics | Direct3D 11. Integrated graphics work at a lower resolution, which the launcher sets | About a GeForce RTX 3060 or Radeon RX 6600 for 1440p with anti-aliasing; more for 4K |
+| Memory | 8 GB | The same |
+| Disk | 4.6 GB free during setup, 3.3 GB after | The same |
+
+These come from tests on a few PCs, so treat the processor and graphics names as a
+guide.
 
 1. Download the latest release, extract it and start `Gamebreaker.exe`.
 2. Choose an install folder and your disc image.
@@ -58,9 +68,9 @@ Every game mode and all eleven courts are here, at the game's original speed.
 
 Play in a window or borderless fullscreen, at up to four times the original
 resolution, with texture filtering and anti-aliasing. The 16:10, 16:9, 21:9 and
-32:9 shapes show more of the court at the sides. 120 frames a second is available
-as an experimental option, and so is 3D on the graphics card, which takes much of
-the work off the processor.
+32:9 shapes show more of the court at the sides. The graphics card does the 3D
+work, which takes much of the load off the processor. 120 frames a second is
+available as an experimental option.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/art/shapes-dark.svg">
@@ -74,7 +84,8 @@ Xbox-type controllers work with rumble, and every keyboard key can be changed;
 keys go by their place, so the defaults sit in the same spots on any layout.
 Music, effects, crowd, voices and commentary have separate volumes. The game's
 twelve cheats are switches in the launcher, the last five versions of your save
-are kept as backups, and F12 takes a screenshot.
+are kept as backups, and F12 takes a screenshot. A save from your Xbox can be
+imported (Settings, Advanced, Saves).
 
 Mods replace the game's files from a `mods` folder, managed on the launcher's Mods
 page: [Using mods](docs/MODS.md) and [Making a mod](docs/MODDING.md).
@@ -111,9 +122,8 @@ launcher, Settings, Keyboard.
 ## Status
 
 This is an early release. Every mode starts and plays, though a whole Be A Legend
-or Street School run has not been finished yet. Four controllers at once, 120
-frames a second and 3D on the graphics card are experimental, and Windows 10 and
-AMD graphics are untested.
+or Street School run has not been finished yet. Four controllers at once and 120
+frames a second are experimental, and Windows 10 and AMD graphics are untested.
 Rarely, the game can stop responding while the picture carries on; restarting it
 clears this.
 
@@ -159,6 +169,17 @@ Only through a layer that presents it as an Xbox controller, such as Steam Input
 <br>
 
 It is built for Windows. Wine and Proton are untested.
+
+</details>
+
+<details>
+<summary><b>Can I bring my save from an Xbox?</b></summary>
+<br>
+
+Yes, if your Xbox lets you copy its saves to the PC. In the launcher, open Settings,
+Advanced, and press Import beside Saves, then choose the folder that holds
+`nbastreet2.sav`. The current save is kept as a backup first. A new install may ask
+you to save once in the game before it imports (Options, Game Data, Save).
 
 </details>
 

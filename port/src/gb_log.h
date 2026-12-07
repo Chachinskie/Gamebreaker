@@ -18,6 +18,11 @@ void gb_log(const char *fmt, ...)
  * Windows user name. Returns out. */
 const char *gb_log_user_path(const char *path, char *out, size_t size);
 
+/* The shader compiler's message for the log. It begins every line with the
+ * game's folder, which can hold the Windows user name: from each line only
+ * what follows the last folder is kept. Returns out. */
+const char *gb_log_shader_message(const char *msg, char *out, size_t size);
+
 /* The first lines of the log: version, compiler, Windows, processor, and the
  * player settings that are set. */
 void gb_log_header(void);

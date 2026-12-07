@@ -1,6 +1,6 @@
 /*
- * gb_vsh_gpu.h - the title's vertex programs run on the graphics card
- * (GB_VSH_GPU=1). See gb_vsh_gpu.c. Used by gb_d3d11.c only.
+ * gb_vsh_gpu.h - the title's vertex programs run on the graphics card (on
+ * unless GB_VSH_GPU=0). See gb_vsh_gpu.c. Used by gb_d3d11.c only.
  */
 #ifndef GB_VSH_GPU_H
 #define GB_VSH_GPU_H
@@ -22,10 +22,16 @@ typedef struct {
     uint32_t tris;           /* triangles, leaving out those that name a vertex twice */
 } GbVshGeometry;
 
-/* Once, with the device. Reads GB_VSH_GPU; with it unset, does nothing and
- * returns 0. With it set, compiles the shader and makes the buffers; on any
- * failure says so in the log and returns 0 (the processor path stays in use). */
-int gb_vsh_gpu_init(struct ID3D11Device *dev, struct ID3D11DeviceContext *ctx);
+/* Does GB_VSH_GPU (or its default, on) ask for the path? Known before there is
+ * a device. */
+int gb_vsh_gpu_wanted(void);
+
+/* Once, with the device. `software`: the device is Windows' software adapter,
+ * where the default is off. Compiles the shader and makes the buffers when the
+ * path is wanted. Writes one line to the log: the path is on, or off and why
+ * (then it returns 0 and the processor path stays in use). Later calls only
+ * return whether it is on. */
+int gb_vsh_gpu_init(struct ID3D11Device *dev, struct ID3D11DeviceContext *ctx, int software);
 
 /* 1 while the path is in use: set up, and not switched off since. */
 int gb_vsh_gpu_on(void);
@@ -44,9 +50,10 @@ int gb_vsh_gpu_geometry(const Nv2aProgramBatch *pb, GbVshGeometry *g);
 /* The program, the constants and this batch's values; binds the input
  * layout, the buffers and the vertex shader. `tw`, `th`: the target's size in
  * the game's pixels; `su`, `sv`: each stage's texture coordinate scale. For
- * the first 3D batches of a run it first runs the self-check: if the card's
- * results differ from the processor's beyond the limits, the path switches
- * itself off for the run and this returns 0. */
+ * the first 3D batches of a run, and for the first batch of a program met
+ * later, it first compares the card's results with the processor's: if they
+ * differ beyond the limits, the path switches itself off for the run and this
+ * returns 0. */
 int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t tw, uint32_t th,
                     const float su[4], const float sv[4]);
 

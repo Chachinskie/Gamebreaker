@@ -76,7 +76,13 @@ if ($AfterPid -gt 0 -and $AfterUpdate) {
         $script:lastGame = @{ code = $gp.ExitCode; secs = [int]((Get-Date) - $t0).TotalSeconds }
         $script:lastGameStart = $t0
         Note ("game ended: exit code {0} after {1} s" -f $gp.ExitCode, $script:lastGame.secs)
-    } catch { Note ("game already ended: " + $_.Exception.Message) }
+    } catch {
+        # It was gone before this launcher was up: its exit code is not known, but its
+        # log says a fatal error or a crash.
+        Note ("game already ended: " + $_.Exception.Message)
+        $script:lastGame = @{ code = 0; secs = 0 }
+        $script:lastGameStart = (Get-Date).AddSeconds(-20)
+    }
 }
 
 # One live launcher at a time. A second start brings the open one to the front
@@ -443,6 +449,9 @@ $script:relRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path     # th
 # Mouse in menus is offered (with MOUSE_MENUS_READY in core.js). $false: Play
 # never passes GB_MOUSE_MENUS, whatever the saved settings say.
 $script:MouseMenusReady = $false
+# Importing a save is offered (with SAVE_IMPORT_READY in core.js). $false: the
+# page's requests for it are refused.
+$script:SaveImportReady = $true
 $script:setupPs = Join-Path $script:relRoot 'setup\setup.ps1'
 $script:updatePs = Join-Path $script:relRoot 'setup\update.ps1'
 $script:upDir = Join-Path $script:relRoot 'update'
@@ -524,6 +533,26 @@ function Get-GraphicsInfo {
     $list = @($names | ForEach-Object { @{ name = $_; integrated = [bool](Test-IntegratedGpu $_) } })
     @{ adapters = $list; integratedOnly = ($list.Count -gt 0 -and -not ($list | Where-Object { -not $_.integrated })) }
 }
+# Why the last start turned "3D on the graphics card" off by itself, from the
+# game's log ([VSH-GPU] lines, port\src\gb_vsh_gpu.c): results, check, compile,
+# setup, uploads, or '' when it did not. The page says it in the row
+# (gpuVertexDesc in core.js).
+function Get-GpuVertexOff([string]$folder) {
+    try {
+        $log = @('logs\game.log', 'logs\game_stderr.txt' | ForEach-Object { Join-Path $folder $_ } | Where-Object { Test-Path -LiteralPath $_ } |
+                 ForEach-Object { Get-Item -LiteralPath $_ } | Sort-Object LastWriteTime) | Select-Object -Last 1
+        if (-not $log) { return '' }
+        foreach ($l in @(Select-String -LiteralPath $log.FullName -Pattern '[VSH-GPU] ' -SimpleMatch | ForEach-Object { $_.Line })) {
+            if ($l -match 'shader did not compile') { return 'compile' }
+            if ($l -match 'could not be set up') { return 'setup' }
+            if ($l -notmatch 'for the rest of this run') { continue }
+            if ($l -match "differ from the processor's") { return 'results' }
+            if ($l -match 'failed \d+ times in a row') { return 'uploads' }
+            return 'check'
+        }
+    } catch { }
+    ''
+}
 function Get-LiveInfo {
     $ver = 'dev'
     $rel = Join-Path $script:relRoot 'setup\release.txt'
@@ -538,10 +567,16 @@ function Get-LiveInfo {
             $m = Select-String -Path $p -Pattern '\[GB\] the game stopped on its own fatal error: (.*)$' | Select-Object -Last 1
             if ($m) { $script:lastGame.fatal = $m.Matches[0].Groups[1].Value.Trim(); Note ("the game stopped on a fatal error: " + $script:lastGame.fatal); break }
         }
+        # A crash leaves a report and a line in the log (port\src\gb_crash.c).
+        if (-not $script:lastGame.fatal) {
+            try { $c = Get-GbCrash $script:folder $script:lastGameStart } catch { $c = $null; Note ("the crash report could not be read: " + $_.Exception.Message) }
+            if ($c) { $script:lastGame.crash = $c; Note ("the game crashed: $($c.what) (exit code 0x$($c.code)); report: $(if ($c.file) { $c.file } else { 'none' })") }
+        }
     }
     $info = [ordered]@{
         folder = $script:folder; defaultFolder = $script:homeDefault
         installed = (Test-Installed $script:folder); version = $ver; displays = $mons; gpu = (Get-GraphicsInfo); tools = (Get-ToolList)
+        vshOff = (Get-GpuVertexOff $script:folder)
         lastGame = $script:lastGame; auto = $Auto; dev = [bool]$Dev; update = (Get-UpdateInfo)
     }
     $info | ConvertTo-Json -Compress -Depth 4
@@ -725,7 +760,7 @@ function Select-PathInner([string]$kind) {
     } else {
         if ($kind -eq 'disc' -and $TestDisc) { return $TestDisc }
         if ($kind -eq 'install' -and $TestFolder) { return $TestFolder }
-        $title = $(if ($kind -eq 'install') { 'Install folder' } elseif ($kind -eq 'move') { 'Move the game to' } else { 'Folder with the extracted disc' })
+        $title = $(if ($kind -eq 'install') { 'Install folder' } elseif ($kind -eq 'savefolder') { 'Folder with the save' } elseif ($kind -eq 'move') { 'Move the game to' } else { 'Folder with the extracted disc' })
         $startAt = $(if ($kind -eq 'install') { $script:folder } elseif ($kind -eq 'move') { Split-Path $script:folder } else { '' })
         return [GbHost.Pick]::Folder($form.Handle, $title, $startAt)
     }
@@ -990,11 +1025,11 @@ function Get-GameEnv($set) {
     # MOUSE_MENUS_READY in core.js): a saved "on" from a test build counts for
     # nothing while the row is hidden.
     if ($script:MouseMenusReady -and $set.mouseMenus -eq $true) { $ge.GB_MOUSE_MENUS = '1' }
-    # 3D on the graphics card (GB_VSH_GPU, port\src\gb_vsh_gpu.c): Experimental,
-    # off unless chosen; off passes nothing (the game's own default is off). The
-    # game checks the card against the processor and turns it off by itself if
-    # they disagree.
-    if ($set.gpuVertex -eq $true) { $ge.GB_VSH_GPU = '1' }
+    # 3D on the graphics card (GB_VSH_GPU, port\src\gb_vsh_gpu.c): on unless
+    # turned off, and said either way, so every start's log names the choice.
+    # The game checks the card against the processor and turns it off by itself
+    # for that run if they disagree (Get-GpuVertexOff).
+    $ge.GB_VSH_GPU = $(if ($set.gpuVertex -eq $false) { '0' } else { '1' })
     # Mods: the game reads <install>\mods by itself (beside GB_SAVE_DIR); the
     # page's one switch turns every mod off for this start.
     if ($set.mods -eq $false) { $ge.GB_MODS = '0' }
@@ -1051,10 +1086,11 @@ $closeTimer.add_Tick({ $closeTimer.Stop(); $form.Close() })
 # Saves (port\src\gb_save.c): <install>\saves\UDATA\45410027\387E8D371AC2 holds
 # the save's files; saves\backups\yyyy-mm-dd_hhmmss\ holds copies of them (the
 # game makes one at start when the save changed, and keeps the newest five).
-# Two kinds are kept apart from those five and never aged out:
-# <date time>_before-unlock (before "Unlock everything") and
-# <date time>_mods-changed (before a start whose set of mods differs).
-$script:BackupName = '^\d{4}-\d\d-\d\d_\d{6}(_before-unlock|_mods-changed)?$'
+# Three kinds are kept apart from those five and never aged out:
+# <date time>_before-unlock (before "Unlock everything"),
+# <date time>_mods-changed (before a start whose set of mods differs) and
+# <date time>_before-import (before an imported save took its place).
+$script:BackupName = '^\d{4}-\d\d-\d\d_\d{6}(_before-unlock|_mods-changed|_before-import)?$'
 function Get-SaveBackups {
     $bd = Join-Path $script:folder 'saves\backups'
     @(Get-ChildItem $bd -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $script:BackupName } |
@@ -1089,9 +1125,41 @@ function Restore-SaveBackup([string]$name) {
     }
 }
 
+# Import a save (setup\saves_lib.ps1, read only when it is asked for). The
+# library finds and checks the save; the page shows what was found and asks for
+# the import with the token, and that same file is imported.
+$script:saveFile = ''; $script:saveToken = ''
+function Send-SaveInspect([string]$path) {
+    $script:saveFile = ''; $script:saveToken = ''
+    try {
+        . (Join-Path $script:relRoot 'setup\saves_lib.ps1')
+        $i = Get-GbSaveInfo $path $script:folder
+        if ($i.ok) {
+            $script:saveFile = $i.path; $script:saveToken = [guid]::NewGuid().ToString('N'); $i.token = $script:saveToken
+            $i.replaces = [bool](Get-ChildItem -LiteralPath (Get-GbSaveDir $script:folder) -File -Force -ErrorAction SilentlyContinue)
+        }
+    } catch { $i = [ordered]@{ ok = $false; reason = 'failed'; text = 'The save could not be imported.'; detail = $_.Exception.Message } }
+    $i.ev = 'saveinspect'
+    Note ('save looked at: ' + $(if ($i.ok) { $i.kind + ', ' + $i.meta } else { $i.reason + $(if ($i.detail) { ' (' + $i.detail + ')' }) }))
+    Send-EngObj $i
+}
+function Import-Save([string]$token) {
+    $file = $script:saveFile; $known = $file -and $token -eq $script:saveToken
+    $script:saveFile = ''; $script:saveToken = ''
+    if (-not $known) { Send-Eng @{ ev = 'saveimported'; ok = $false; text = 'Choose the save again.' }; return }
+    try {
+        . (Join-Path $script:relRoot 'setup\saves_lib.ps1')
+        $r = Import-GbSave $file $script:folder
+    } catch { $r = [ordered]@{ ok = $false; reason = 'failed'; text = 'The save could not be imported.'; detail = $_.Exception.Message } }
+    $r.ev = 'saveimported'
+    Note ('save import: ' + $(if ($r.ok) { "ok, signature $($r.signed), backup $($r.backup)" } else { $r.reason + $(if ($r.detail) { ' (' + $r.detail + ')' }) }))
+    Send-EngObj $r
+}
+
 function Invoke-Live([string]$what) {
     Note "page asks: $what"
     $verb, $rest = $what -split ':', 2
+    if ($verb -in 'savepick', 'saveimport' -and -not $script:SaveImportReady) { Note 'importing a save is not offered'; return }
     switch ($verb) {
         'check'  { Start-Engine 'check' @('-CheckOnly', '-Folder', $script:folder) }
         'folder' {
@@ -1140,11 +1208,20 @@ function Invoke-Live([string]$what) {
         }
         'uprollback' { Start-Engine 'uproll' @('-Action', 'rollback', '-Folder', $script:folder, '-Reason', 'The launcher closed while the files were being replaced.') $script:updatePs }
         'copylog' {
-            # The latest setup log, then the end of the game's own log (logs\game.log,
-            # port\src\gb_save.c) and this launcher's log: what a report needs.
-            # log_report.ps1 leaves the player's profile and synced-folder names out.
-            $report = Get-GbLogReport $script:folder $log
+            # The last run's crash report, the latest setup log, the end of the game's own
+            # log (logs\game.log, port\src\gb_save.c) and of this launcher's log: what a
+            # report needs. log_report.ps1 leaves the player's profile and synced-folder
+            # names out.
+            $report = Get-GbLogReport $script:folder $log $script:lastGameStart
             if ($report) { [Windows.Forms.Clipboard]::SetText($report); Send-Eng @{ ev = 'copied'; ok = $true } } else { Send-Eng @{ ev = 'copied'; ok = $false } }
+        }
+        'opencrash' {
+            # The logs folder, with the crash report selected.
+            $lg = Join-Path $script:folder 'logs'
+            $cf = $(if ($script:lastGame -and $script:lastGame.crash) { $script:lastGame.crash.file } else { '' })
+            $how = $(if ($cf -and (Test-Path -LiteralPath (Join-Path $lg $cf))) { '/select,"' + (Join-Path $lg $cf) + '"' } else { '"' + $lg + '"' })
+            try { Start-Process explorer.exe -ArgumentList $how }
+            catch { Send-Eng @{ ev = 'saves'; ok = $false; text = 'The logs folder could not be opened.' } }
         }
         'opensaves' {
             $sv = Join-Path $script:folder 'saves'
@@ -1182,6 +1259,8 @@ function Invoke-Live([string]$what) {
             }
         }
         'restore' { Restore-SaveBackup $rest }
+        'savepick' { $p = Select-Path 'savefolder'; if ($p) { Send-SaveInspect $p } else { Send-Eng @{ ev = 'saveinspect'; cancelled = $true } } }
+        'saveimport' { Import-Save $rest }
         'modsget' { Send-ModList }
         'modspick' { $p = Select-Path 'modzip'; if ($p) { Send-ModInspect $p } else { Send-EngObj ([ordered]@{ ev = 'modinspect'; cancelled = $true }) } }
         'modsforget' { $script:modZip = ''; $script:modToken = '' }

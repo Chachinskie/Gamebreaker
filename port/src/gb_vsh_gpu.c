@@ -10,14 +10,17 @@
  * card: its distinct vertices are fetched once, and the interpreter shader
  * (gb_vsh.hlsl, embedded by CMake) runs the title's program for each.
  *
- * A player setting, off by default: GB_VSH_GPU=1. Unset, nothing here runs.
+ * A player setting, on by default: GB_VSH_GPU=0 turns it off, and then nothing
+ * here runs. On a software adapter (no graphics driver) the default is off and
+ * GB_VSH_GPU=1 turns it on. Every start says in the log which path it took.
  *
  * Every build checks the card at the first 3D batches of a run: their
  * vertices are captured from the shader (stream output), read back and
- * compared with the processor's interpreter. If any vertex is outside the
- * limits below, the path switches itself off for the run and says so in
- * logs\game.log. A shader that does not compile, a buffer that cannot be
- * made, or device calls that keep failing do the same.
+ * compared with the processor's interpreter. After that, each vertex program
+ * met for the first time has its first batch compared the same way. If any
+ * vertex is outside the limits below, the path switches itself off for the
+ * run and says so in logs\game.log. A shader that does not compile, a buffer
+ * that cannot be made, or device calls that keep failing do the same.
  *
  * Limits (a card may round a division one last bit differently from a
  * processor): a vertex in or near the picture by more than 1/16 of a pixel
@@ -53,6 +56,11 @@
 #define VP_CHECK_VERTS   2000u             /* and at least this many vertices, */
 #define VP_CHECK_MAX     64u               /* but no more batches than this */
 #define VP_FAIL_LIMIT 16u                  /* device calls failing in a row before the path is switched off */
+#define VP_PROGS      64                    /* programs the check of each program keeps (the game has 18) */
+#define VP_PROG_VERTS 2048u                 /* the most vertices it compares of a program's batch */
+#define VP_PROG_TRIES 8u                    /* batches whose every vertex the processor looks at for one in front of the eye; */
+#define VP_PROG_PROBE 16u                   /* after them, this many vertices of each batch, */
+#define VP_PROG_LOOKS 65536u                /* until this many batches were all behind the eye (a match had 1,958 of one program) */
 
 typedef struct {                            /* cbuffer VB of gb_vsh.hlsl */
     float    imm[16][4];
@@ -106,6 +114,8 @@ static struct {
     /* the program in use: which inputs it reads */
     uint32_t rev, start, reads, len;
     int rev_valid, prog_ok;
+    uint64_t prog_hash;                     /* of its instructions, start slot to the FINAL one */
+    int prog_at;                            /* its entry in progs: PROG_UNKNOWN until looked up, PROG_NONE when full */
     /* index remap */
     struct { uint32_t gen, index, slot; } hash[VP_HASH];
     uint32_t gen;
@@ -117,8 +127,13 @@ static struct {
     uint32_t check_left;                    /* batches the self-check may still compare (0: done) */
     uint32_t check_min;                     /* batches it must compare */
     VpCompare self;
+    /* the check of each program: those the card has drawn with this run */
+    struct { uint64_t hash; uint32_t batches; int done; } progs[VP_PROGS];
+    int nprogs;
     uint32_t fails;                         /* device calls failed in a row */
 } VP;
+
+enum { PROG_NONE = -1, PROG_UNKNOWN = -2 };  /* VP.prog_at */
 
 
 static ID3DBlob *vp_compile(void)
@@ -131,9 +146,10 @@ static ID3DBlob *vp_compile(void)
     hr = D3DCompile(text, len, "gb_vsh", NULL, NULL, "vsp", "vs_5_0",
                     D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr)) {
-        const char *msg = err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "";
+        char msg[300];
         gb_log("[VSH-GPU] the graphics card's vertex shader did not compile (0x%08lX): vertex programs stay on"
-               " the processor. %.300s\n", (unsigned long)hr, msg);
+               " the processor. %s\n", (unsigned long)hr,
+               gb_log_shader_message(err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "", msg, sizeof msg));
         if (err) ID3D10Blob_Release(err);
         return NULL;
     }
@@ -166,7 +182,24 @@ static void vp_off(const char *why)
     gb_log("[VSH-GPU] %s: vertex programs run on the processor for the rest of this run\n", why);
 }
 
-int gb_vsh_gpu_init(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+#define GB_VSH_GPU_DEFAULT 1                /* on unless GB_VSH_GPU says otherwise */
+
+/* What GB_VSH_GPU asks for: 1 on, 0 off, -1 nothing (unset or empty). */
+static int vp_asked(void)
+{
+    const char *e = getenv("GB_VSH_GPU");
+
+    return !e || !e[0] ? -1 : e[0] != '0';
+}
+
+int gb_vsh_gpu_wanted(void)
+{
+    int asked = vp_asked();
+
+    return asked < 0 ? GB_VSH_GPU_DEFAULT : asked;
+}
+
+int gb_vsh_gpu_init(ID3D11Device *dev, ID3D11DeviceContext *ctx, int software)
 {
     static const char *const sem = "ATTR";
     static const D3D11_SO_DECLARATION_ENTRY so[] = {
@@ -180,19 +213,24 @@ int gb_vsh_gpu_init(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     UINT stride = sizeof(VpOut);
     ID3DBlob *b;
     HRESULT hr;
-    const char *e;
     int a;
 
     if (VP.tried)
         return VP.on;
     VP.tried = 1;
-    e = getenv("GB_VSH_GPU");
-    if (!e || !e[0] || e[0] == '0')
+    if (!gb_vsh_gpu_wanted()) {
+        gb_log("[VSH-GPU] off: turned off (GB_VSH_GPU=0); vertex programs run on the processor\n");
         return 0;
+    }
+    if (software && vp_asked() < 0) {
+        gb_log("[VSH-GPU] off: software adapter; vertex programs run on the processor\n");
+        return 0;
+    }
     VP.dev = dev;
     VP.ctx = ctx;
     VP.check_left = VP_CHECK_MAX;
     VP.check_min = VP_CHECK_BATCHES;
+    VP.prog_at = PROG_UNKNOWN;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
     if (!(b = vp_compile()))
@@ -273,6 +311,7 @@ int gb_vsh_gpu_on(void)
 static int vp_scan(const Nv2aProgramBatch *pb)
 {
     uint32_t s, reads = 0, n = 0;
+    uint64_t h = 1469598103934665603ull;    /* FNV-1a over the words the program is made of */
     int final = 0;
 
     for (s = pb->start_slot; s < VP_SLOTS; s++) {
@@ -291,6 +330,8 @@ static int vp_scan(const Nv2aProgramBatch *pb)
             if (mux[k] == 2)
                 reads |= 1u << ((ins[1] >> 9) & 15u);
         }
+        for (k = 1; k < 4; k++)
+            h = (h ^ ins[k]) * 1099511628211ull;
         n++;
         if (ins[3] & 1u) { final = 1; break; }
     }
@@ -300,6 +341,8 @@ static int vp_scan(const Nv2aProgramBatch *pb)
     VP.prog_ok = final;
     VP.reads = reads;
     VP.len = n;
+    VP.prog_hash = h;
+    VP.prog_at = PROG_UNKNOWN;
     return final;
 }
 
@@ -541,6 +584,14 @@ static void vp_cpu(VpCpu *cpu, uint32_t n)
         cpu[k].ok = nv2a_backend_transform(VP.src[k], &cpu[k].v, &cpu[k].e);
 }
 
+/* The processor's vertex is in front of the eye and finite. */
+static int vp_cpu_front(const Nv2aVertex *v)
+{
+    double cw = v->rhw != 0.0f ? 1.0 / (double)v->rhw : 0.0;   /* the processor's own w */
+
+    return v->rhw > 0.0f && (v->x - v->x) + (v->y - v->y) + (v->z - v->z) == 0.0f && cw > 0.001;
+}
+
 /* Compare each card vertex with the processor's by the limits at the top of
  * this file. Returns the number of vertices over the limits. */
 static long vp_compare_data(const VpOut *gpu, const VpCpu *cpu, const VpCtx *x, VpCompare *c)
@@ -574,7 +625,7 @@ static long vp_compare_data(const VpOut *gpu, const VpCpu *cpu, const VpCtx *x, 
              * failure, unless the two w are the same within the limit (a
              * vertex on the clipping plane itself). */
             double cw = v->rhw != 0.0f ? 1.0 / (double)v->rhw : 0.0;   /* the processor's own w */
-            int cpu_front = v->rhw > 0.0f && (v->x - v->x) + (v->y - v->y) + (v->z - v->z) == 0.0f && cw > 0.001;
+            int cpu_front = vp_cpu_front(v);
             int gpu_front = gw > 0.001 && gw - gw == 0.0 && o->pos[0] - o->pos[0] == 0.0f
                             && o->pos[1] - o->pos[1] == 0.0f && o->pos[2] - o->pos[2] == 0.0f;
             if (!cpu_front || !gpu_front) {
@@ -649,17 +700,20 @@ static long vp_compare_data(const VpOut *gpu, const VpCpu *cpu, const VpCtx *x, 
     return (long)(c->bad_pos + c->bad_z + c->bad_col + c->bad_tc + c->bad_out + c->bad_side - bad0);
 }
 
-/* The self-check's compare: capture, wait for the card, compare. Returns the
- * number of vertices over the limits, or -1 when the read-back failed. */
+/* The compare of both checks: capture the batch's first `most` vertices, wait
+ * for the card, compare. Returns the number of vertices over the limits, or
+ * -1 when the read-back failed. */
 static long vp_compare(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t tw, uint32_t th,
-                       const float su[4], const float sv[4], VpCompare *c)
+                       const float su[4], const float sv[4], uint32_t most, VpCompare *c)
 {
     D3D11_MAPPED_SUBRESOURCE map;
     VpCtx x;
     long bad;
 
     vp_ctx(&x, pb, g->nverts, tw, th, su, sv);
-    vp_capture(x.n, VP.so_read, 1);
+    if (x.n > most)
+        x.n = most;
+    vp_capture(x.n, VP.so_read, most >= VP_SO_VERTS);
     vp_cpu(VP.cpu, x.n);
     if (FAILED(ID3D11DeviceContext_Map(VP.ctx, (ID3D11Resource *)VP.so_read, 0, D3D11_MAP_READ, 0, &map)))
         return -1;
@@ -669,6 +723,87 @@ static long vp_compare(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint3
 }
 
 
+/* A check failed: the path off, with what was over the limits. `of` names the
+ * program, or is empty. */
+static void vp_check_failed(long bad, const VpCompare *c, const char *of)
+{
+    char why[384];
+
+    if (bad < 0)
+        snprintf(why, sizeof why, "the graphics card's results%s could not be read back for the check", of);
+    else
+        snprintf(why, sizeof why, "the graphics card's vertex results%s differ from the processor's"
+                 " (%ld of %llu vertices over the limits: position %llu, depth %llu, colour %llu,"
+                 " texture coordinate %llu, well outside the picture %llu, in front of the eye on one"
+                 " side only %llu)", of, bad, (unsigned long long)(c->verts + c->out),
+                 (unsigned long long)c->bad_pos, (unsigned long long)c->bad_z,
+                 (unsigned long long)c->bad_col, (unsigned long long)c->bad_tc,
+                 (unsigned long long)c->bad_out, (unsigned long long)c->bad_side);
+    vp_off(why);
+}
+
+/* The current program's entry in VP.progs, made the first time the card takes
+ * a batch of it; PROG_NONE when the table is full (that program gets no check
+ * of its own). */
+static int vp_prog_entry(void)
+{
+    int k;
+
+    for (k = 0; k < VP.nprogs; k++)
+        if (VP.progs[k].hash == VP.prog_hash)
+            return k;
+    if (VP.nprogs == VP_PROGS)
+        return PROG_NONE;
+    VP.progs[VP.nprogs].hash = VP.prog_hash;
+    VP.progs[VP.nprogs].batches = 0;
+    VP.progs[VP.nprogs].done = 0;
+    return VP.nprogs++;
+}
+
+/* Whether the processor finds a vertex in front of the eye in the first `n` of
+ * the batch, looking at every `step`th. Costs the card nothing: a compare of a
+ * batch that is all behind the eye would wait for the card and say nothing. */
+static int vp_probe_front(uint32_t n, uint32_t step)
+{
+    uint32_t k;
+    Nv2aVertex v;
+    Nv2aVertexExt e;
+
+    for (k = 0; k < n; k += step)
+        if (nv2a_backend_transform(VP.src[k], &v, &e) && vp_cpu_front(&v))
+            return 1;
+    return 0;
+}
+
+/* The check of each program: the first batch the card takes of a program the
+ * self-check has not compared, before it is drawn. A batch all behind the eye
+ * has no vertex to compare, so it is drawn and the next one is looked at: the
+ * game draws some objects for a long time before they come into view. 0 when
+ * the check failed (the path is off). */
+static int vp_check_program(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t tw, uint32_t th,
+                            const float su[4], const float sv[4])
+{
+    VpCompare c;
+    uint32_t n = g->nverts > VP_PROG_VERTS ? VP_PROG_VERTS : g->nverts;
+    uint32_t looks = VP.progs[VP.prog_at].batches++;
+    long bad;
+    if (looks + 1u >= VP_PROG_LOOKS)
+        VP.progs[VP.prog_at].done = 1;      /* never in view: nothing more to look at */
+    if (!vp_probe_front(n, looks >= VP_PROG_TRIES && n > VP_PROG_PROBE ? n / VP_PROG_PROBE : 1u))
+        return 1;
+    memset(&c, 0, sizeof c);
+    bad = vp_compare(pb, g, tw, th, su, sv, VP_PROG_VERTS, &c);
+    if (bad != 0) {
+        char of[40];
+        snprintf(of, sizeof of, " for program %016llX", (unsigned long long)VP.prog_hash);
+        vp_check_failed(bad, &c, of);
+        return 0;
+    }
+    if (c.verts + c.out > 0)
+        VP.progs[VP.prog_at].done = 1;
+    return 1;
+}
+
 int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t tw, uint32_t th,
                     const float su[4], const float sv[4])
 {
@@ -676,6 +811,9 @@ int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t
     UINT strides[16], offsets[16];
     VpBatch vb;
     int a, st;
+
+    if (VP.prog_at == PROG_UNKNOWN)
+        VP.prog_at = vp_prog_entry();
 
     /* the program, the constants, and this batch's values */
     if (!VP.prog_sent || memcmp(VP.prog_copy, pb->program, sizeof VP.prog_copy) != 0) {
@@ -724,24 +862,17 @@ int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t
 
     /* The self-check: the first batches of the run, before the card draws
      * them. The vertex buffer holds the distinct vertices in order, so a
-     * point list over them captures each once. */
+     * point list over them captures each once. After it, the check of each
+     * program the self-check did not compare. */
     if (VP.check_left) {
-        long bad = vp_compare(pb, g, tw, th, su, sv, &VP.self);
-        char why[384];
+        uint64_t had = VP.self.verts + VP.self.out;
+        long bad = vp_compare(pb, g, tw, th, su, sv, VP_SO_VERTS, &VP.self);
         if (bad != 0) {
-            if (bad < 0)
-                snprintf(why, sizeof why, "the graphics card's results could not be read back for the check");
-            else
-                snprintf(why, sizeof why, "the graphics card's vertex results differ from the processor's"
-                         " (%ld of %llu vertices over the limits: position %llu, depth %llu, colour %llu,"
-                         " texture coordinate %llu, well outside the picture %llu, in front of the eye on one"
-                         " side only %llu)", bad, (unsigned long long)(VP.self.verts + VP.self.out),
-                         (unsigned long long)VP.self.bad_pos, (unsigned long long)VP.self.bad_z,
-                         (unsigned long long)VP.self.bad_col, (unsigned long long)VP.self.bad_tc,
-                         (unsigned long long)VP.self.bad_out, (unsigned long long)VP.self.bad_side);
-            vp_off(why);
+            vp_check_failed(bad, &VP.self, "");
             return 0;
         }
+        if (VP.prog_at >= 0 && VP.self.verts + VP.self.out > had)
+            VP.progs[VP.prog_at].done = 1;  /* this program is compared: no check of its own */
         if (--VP.check_left == 0
             || (VP.self.batches >= VP.check_min && VP.self.verts + VP.self.out >= VP_CHECK_VERTS)) {
             VP.check_left = 0;
@@ -750,6 +881,9 @@ int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t
                    (unsigned long long)(VP.self.verts + VP.self.out), (unsigned long long)VP.self.batches,
                    VP.self.max_px, VP.self.max_z);
         }
+    } else if (VP.prog_at >= 0 && !VP.progs[VP.prog_at].done) {
+        if (!vp_check_program(pb, g, tw, th, su, sv))
+            return 0;
     }
     return 1;
 }

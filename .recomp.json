@@ -23,11 +23,11 @@
     { "label": "Making a mod", "url": "https://github.com/GamebreakerDev/Gamebreaker/blob/main/docs/MODDING.md" }
   ],
   "help": [
-    "Testing on AMD and Intel graphics",
+    "Testing on AMD graphics and on PCs with only Intel graphics",
     "Testing on Windows 10",
     "Testing with non-US keyboards",
     "Bug reports with the game's log attached",
     "Mods"
   ],
-  "notes": "Plays from boot to the end of a match in every mode. A launcher builds the game from your own disc and keeps it updated. Widescreen up to 32:9, higher resolutions, anti-aliasing, controllers and keyboard, the game's cheats, and mods. 120 frames a second is experimental. The SHA-1 is of default.xbe on the USA disc."
+  "notes": "Plays from boot to the end of a match in every mode. A launcher builds the game from your own disc and keeps it updated. 3D on the graphics card, widescreen up to 32:9, higher resolutions, anti-aliasing, controllers and keyboard, the game's cheats, Xbox save import, and mods. 120 frames a second is experimental. The SHA-1 is of default.xbe on the USA disc."
 }

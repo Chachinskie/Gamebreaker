@@ -29,6 +29,9 @@ void gb_overlay_release(void);
  * e.g. "xlp0005.nfx"; the overlay uses it to know which screen is up. */
 void gb_overlay_note_movie(const char *base);
 
+/* The last one: 1 the title and main-menu group, 2 another, 0 none yet. */
+int gb_overlay_movie_class(void);
+
 /* Milliseconds of the start screen still to show; 0 once it has finished or
  * when it never started (no Direct3D 11 window). */
 unsigned gb_overlay_start_left_ms(void);

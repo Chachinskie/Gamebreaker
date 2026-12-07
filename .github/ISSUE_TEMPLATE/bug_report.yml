@@ -41,7 +41,7 @@ body:
       label: Log
       description: >
         For a problem in the game, drag `logs\game.log` from your install folder into this box.
-        For setup, the launcher or an update, press Copy logs under Settings, Advanced and paste the result.
+        After a crash, and for setup, the launcher or an update, press Copy logs under Settings, Advanced and paste the result: it includes the crash report.
         The log holds the version, your Windows version, processor, graphics card and settings.
     validations:
       required: true

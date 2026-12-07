@@ -172,8 +172,8 @@
                   </div>
                 </div>
                 <div class="row">
-                  <div class="row-text"><div class="row-label">3D on the graphics card</div><div class="row-desc">Experimental. Turn off if a picture looks wrong</div></div>
-                  <div class="row-control"><button class="toggle" role="switch" data-setting="gpuVertex" aria-checked="false" aria-label="3D on the graphics card"><span class="toggle-track"><span class="toggle-knob"></span></span></button></div>
+                  <div class="row-text"><div class="row-label">3D on the graphics card</div><div class="row-desc" data-bind="gpuVertexDesc">Turn off if a picture looks wrong</div></div>
+                  <div class="row-control"><button class="toggle" role="switch" data-setting="gpuVertex" aria-checked="true" aria-label="3D on the graphics card"><span class="toggle-track"><span class="toggle-knob"></span></span></button></div>
                 </div>
                 <div class="row">
                   <div class="row-text"><div class="row-label">Frame counter</div></div>
@@ -559,6 +559,7 @@
                 <div class="row-control row-buttons">
                   <button class="btn btn-small" data-open-saves>Open folder</button>
                   <button class="btn btn-small" data-restore>Restore backup</button>
+                  <button class="btn btn-small" data-save-import hidden>Import</button>
                 </div>
               </div>
               <div class="row">
@@ -849,6 +850,24 @@
         <button class="btn btn-quiet" data-sheet-close>Cancel</button>
       </div>
     </div>
+    <div class="sheet-state" data-sheet="saveimport" hidden>
+      <h2 class="sheet-title">Import a save</h2>
+      <p class="sheet-cost" role="status" data-bind="saveWhy" hidden></p>
+      <div class="step-actions">
+        <button class="btn btn-primary" data-save-pick>From a folder</button>
+        <button class="btn btn-quiet" data-sheet-close>Cancel</button>
+      </div>
+    </div>
+    <div class="sheet-state" data-sheet="saveconfirm" hidden>
+      <h2 class="sheet-title">Import this save?</h2>
+      <p class="sheet-cost mono" data-bind="saveFrom"></p>
+      <p class="sheet-cost" data-bind="saveDate"></p>
+      <p class="sheet-cost" data-save-replaces>Replaces the current save, which is kept as a backup first.</p>
+      <div class="step-actions">
+        <button class="btn btn-primary" data-save-import-go>Import</button>
+        <button class="btn btn-quiet" data-sheet-close>Cancel</button>
+      </div>
+    </div>
     <div class="sheet-state" data-sheet="checked" hidden>
       <h2 class="sheet-title" data-bind="checkTitle">Problems found</h2>
       <ul class="sheet-notes" data-check-list></ul>
@@ -888,6 +907,7 @@
       <p class="sheet-cost mono" data-bind="crashText"></p>
       <div class="step-actions">
         <button class="btn btn-primary" data-copylog>Copy logs</button>
+        <button class="btn btn-quiet" data-open-crash hidden>Open folder</button>
         <button class="btn btn-quiet" data-sheet-close>Close</button>
       </div>
     </div>

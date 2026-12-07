@@ -103,7 +103,7 @@ that leaves `draw_program` NULL, such as the toolkit's CPU rasteriser, behaves
 exactly as without this.
 
 Why: `port\src\gb_vsh_gpu.c` runs the program on the graphics card for 3D
-batches (the player setting `GB_VSH_GPU=1`), which takes most of the
+batches (on unless `GB_VSH_GPU=0`), which takes most of the
 executor's work away. The executor is the one thread that limits the frame
 rate.
 

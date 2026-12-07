@@ -129,7 +129,7 @@ variables the launcher sets; they work the same from a prompt:
 | `GB_D3D11_ANISO` | 0, 1, 2, 4, 8, 16 |
 | `GB_D3D11_MSAA` | 0, 2, 4, 8 |
 | `GB_D3D11_ADAPTER` | `high` for the fastest graphics chip; unset: Windows' choice |
-| `GB_VSH_GPU` | 1 for 3D on the graphics card (experimental; checked against the processor at the first 3D scene, off by itself if they differ) |
+| `GB_VSH_GPU` | 0 to run the game's vertex programs on the processor; unset or 1: on the graphics card (checked against the processor at the first 3D scenes and at each vertex program first met later, off by itself for the run if they differ). On a software adapter unset means 0 |
 | `GB_SHOW_FPS` | 1 for the frame counter |
 | `GB_GAME_HZ` | 60, 120 (experimental) |
 | `GB_SKIP_INTRO` | 1 to leave out the intro film (the title screen follows the legal notice) |
@@ -181,9 +181,11 @@ saves a screenshot. Ctrl+F9 switches the texture dump on and off.
   screenshots), `gb_bgsound.c` (sound in the background), `gb_pad.c`
   (controllers and keys by place), `gb_sticky.c` (Windows' Sticky Keys
   shortcut while the game is in front), `gb_save.c` (save folder, backups,
-  the write guard, the log file and the error box), `gb_mods.c` (the mods
+  the write guard, the log file and the error box), `gb_crash.c` (the report
+  written when the game crashes), `gb_mods.c` (the mods
   folder, archive and pack pieces), `gb_textures.c` (pictures replaced by
-  fingerprint, the texture dump), `gb_cpu.c` (thread placement on processors
+  fingerprint, the texture dump), `gb_rate.c` (what keeps its speed at
+  120 frames a second), `gb_cpu.c` (thread placement on processors
   with performance and efficiency cores), `gb_vsh_gpu.c` and `gb_vsh.hlsl`
   (3D on the graphics card: the game's vertex programs run in a shader).
 - `port\config\seed_functions.json` lists function addresses the

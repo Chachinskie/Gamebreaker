@@ -13,18 +13,20 @@ welcome as issues.
 
 ## Picture
 
-- **Frame rate 120 is experimental.** At 120 the players' moves (shots,
-  steals, tricks and the like) play about twice as fast as they should. The
-  clock, the turbo and Gamebreaker meters, the camera fly-by before tip-off,
-  the player introductions, replays and a held direction in menus keep their
-  speed. Use 60 for normal play. On a busy PC some pictures are left out to
+- **Frame rate 120 is experimental.** The game's speed, the players' moves, the
+  crowd, the nets, the score display and the main menus have been measured
+  against 60 and keep its speed. A few things still run up to twice as fast:
+  some menu screens' picture fades, the displays of some game modes, some
+  special effects, and the ball's toss as the players walk on before tip-off.
+  Use 60 if something looks wrong. On a busy PC some pictures are left out to
   keep the game's speed.
-- **3D on the graphics card is experimental and off by default** (Settings,
-  Display). It has been tested on an NVIDIA card and on Windows' own software
-  graphics; AMD and Intel graphics are untested. Each start checks the card's
-  first 3D results against the processor's and turns it off by itself if they
-  differ, writing why in `logs\game.log`. If a picture looks wrong with it on,
-  turn it off and report the screen.
+- **3D on the graphics card has been tested on few cards**: NVIDIA graphics, one
+  Intel graphics chip (Arc 140T) and Windows' own software graphics. AMD graphics
+  are untested. The game checks the card's results against the processor's at
+  every start and the first time each kind of 3D work appears. If they differ,
+  the processor does the 3D work for the rest of that run and the launcher says
+  why. If a picture looks wrong, turn it off (Settings, Display) and report the
+  screen.
 - **"Menus wide" and "All wide" stretch flat screens** to the display's
   width, by design: menus, films, and the rendered player pictures on the
   player selection screens look wider than on a console. "4:3" keeps them in
@@ -64,6 +66,14 @@ welcome as issues.
   applies them only when it builds a player's ratings, which it did not do there
   after the cheats were set. No Counters and Explosive Rims are unconfirmed.
 
+## Saves
+
+- **An imported Xbox save is only partly checked.** A console signs its saves
+  with a key this project does not have, so Import checks the file's layout and
+  a few of its values; damage elsewhere in it is not found. If something is
+  wrong afterwards, Restore backup brings back the save from before the import.
+- A save cannot be taken back to an Xbox.
+
 ## Mods
 
 - Mods are new in 0.1.1. Replaced court textures, pictures, menu text, songs,
@@ -87,6 +97,7 @@ welcome as issues.
 - With Windows' Smart App Control on, setup builds and runs a small test
   program first and stops if Windows blocks it. This is untested with the
   feature on.
-- **Some updates rebuild the whole game once:** from 0.1.0 to 0.1.1, and to
-  0.1.3. That takes a few minutes, about as long as the first setup's build.
-  Other updates recompile only the files that changed.
+- **Some updates rebuild the whole game once:** from 0.1.0 to 0.1.1, to 0.1.3,
+  and to 0.2.0 from a version before 0.1.3. That takes a few minutes, about as
+  long as the first setup's build. Other updates recompile only the files that
+  changed.

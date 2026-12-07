@@ -61,6 +61,10 @@
  *                          "graphics chip"), "high" the one DXGI ranks for high
  *                          performance, or a number (0 is the first adapter).
  *                          The log's "[D3D11] adapter:" line names the one used
+ *   GB_VSH_GPU=0           the game's vertex programs run on the processor. By
+ *                          default the graphics card runs them for 3D batches
+ *                          (gb_vsh_gpu.c), except on a software adapter, where
+ *                          GB_VSH_GPU=1 asks for it
  *
  */
 /*
@@ -77,6 +81,7 @@
 #include <math.h>
 
 #include "nv2a_backend.h"   /* toolkit, src/kernel */
+#include "gb_crash.h"       /* the crash report */
 #include "gb_d3d11.h"
 #include "gb_save.h"        /* the save-write guard */
 #include "gb_log.h"         /* the log for bug reports */
@@ -878,6 +883,7 @@ static DWORD WINAPI gb_window_thread(LPVOID unused)
     int cw = G.win_w, ch = G.win_h, x = 60, y = 40;
 
     (void)unused;
+    gb_crash_name_thread(GB_THREAD_WINDOW);
     if (!G.fixed_window) {
         /* Per-monitor DPI aware (this thread's windows only), so that on a
          * monitor scaled to 150% Windows does not stretch the picture a second
@@ -1179,8 +1185,9 @@ static ID3DBlob *compile_with(const char *entry, const char *target, const D3D_S
     HRESULT hr = D3DCompile(GB_HLSL, sizeof GB_HLSL - 1, "gb_d3d11", defs, NULL,
                             entry, target, 0, 0, &code, &err);
     if (FAILED(hr)) {
+        char msg[300];
         gb_log("[D3D11] shader %s: %s\n", entry,
-                err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?");
+               gb_log_shader_message(err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?", msg, sizeof msg));
         if (err) ID3D10Blob_Release(err);
         return NULL;
     }
@@ -1203,7 +1210,7 @@ static int gb_init_once(void)
     ID3DBlob *b;
     HRESULT hr;
     const char *e;
-    int scale = 2;
+    int scale = 2, software = 0;
 
     if (G.tried)
         return G.ok;
@@ -1331,10 +1338,30 @@ static int gb_init_once(void)
         if (SUCCEEDED(hr)) hr = IDXGIDevice_GetAdapter(dxd, &ad);
         if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetParent(ad, &IID_IDXGIFactory, (void **)&fac);
         if (FAILED(hr)) { fail("DXGI factory", hr); return 0; }
-        if (SUCCEEDED(IDXGIAdapter_GetDesc(ad, &adesc)))
-            gb_log("[D3D11] adapter: %ls (vendor 0x%04X, %u MB of its own memory, %u MB shared)\n",
+        if (SUCCEEDED(IDXGIAdapter_GetDesc(ad, &adesc))) {
+            IDXGIAdapter1 *ad1 = NULL;
+            DXGI_ADAPTER_DESC1 d1;
+            LARGE_INTEGER umd;
+            char drv[48] = "driver version unknown";
+
+            /* The driver's version, for a bug report: the four numbers Windows
+             * shows for it. */
+            if (SUCCEEDED(IDXGIAdapter_CheckInterfaceSupport(ad, &IID_IDXGIDevice, &umd)))
+                snprintf(drv, sizeof drv, "driver %u.%u.%u.%u", (unsigned)HIWORD(umd.HighPart), (unsigned)LOWORD(umd.HighPart),
+                         (unsigned)HIWORD(umd.LowPart), (unsigned)LOWORD(umd.LowPart));
+            gb_log("[D3D11] adapter: %ls (vendor 0x%04X, %u MB of its own memory, %u MB shared, %s)\n",
                     adesc.Description, adesc.VendorId, (unsigned)(adesc.DedicatedVideoMemory >> 20),
-                    (unsigned)(adesc.SharedSystemMemory >> 20));
+                    (unsigned)(adesc.SharedSystemMemory >> 20), drv);
+            /* A software adapter: the flag, or Microsoft Basic Render Driver by
+             * its numbers (on a PC without a graphics driver that one is the
+             * primary adapter and does not carry the flag). */
+            software = adesc.VendorId == 0x1414 && adesc.DeviceId == 0x8C;
+            if (SUCCEEDED(IDXGIAdapter_QueryInterface(ad, &IID_IDXGIAdapter1, (void **)&ad1))) {
+                if (SUCCEEDED(IDXGIAdapter1_GetDesc1(ad1, &d1)) && (d1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                    software = 1;
+                IDXGIAdapter1_Release(ad1);
+            }
+        }
 
         GetClientRect(G.hwnd, &cr);
         memset(&sd, 0, sizeof sd);
@@ -1478,6 +1505,7 @@ static int gb_init_once(void)
             G.flip_model ? "flip-model" : "blit-model", G.res_window ? "follows the window, now " : "",
             G.res, G.period_ns > 0 ? "on" : "off",
             G.vsync_req < 0 ? "auto" : G.vsync_req ? "on" : "off");
+    gb_vsh_gpu_init(G.dev, G.ctx, software);    /* one line in the log, on or off */
     fflush(stderr);
     return 1;
 }
@@ -2955,8 +2983,8 @@ static void gb_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 }
 
 /* A batch that runs the title's vertex program, offered by the executor
- * before it transforms the batch (the project's toolkit patch). With
- * GB_VSH_GPU=1 the graphics card runs the program for a 3D batch
+ * before it transforms the batch (the project's toolkit patch). Unless
+ * GB_VSH_GPU=0 the graphics card runs the program for a 3D batch
  * (gb_vsh_gpu.c); returns 0 to leave the batch to the executor, which then
  * transforms it and calls gb_draw as without this. A flat batch (menus, HUD,
  * text, films) always goes that way, so everything gb_draw does with flat
@@ -2977,7 +3005,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     uint64_t tex0_hash = 0;
     int st, flat, clipped;
 
-    if (!gb_init() || !gb_vsh_gpu_init(G.dev, G.ctx) || !gb_vsh_gpu_take(pb, G.frame))
+    if (!gb_init() || !gb_vsh_gpu_take(pb, G.frame))    /* 0 for every batch while the path is off */
         return 0;
     if (!(t = target_for(s)) || !gb_vsh_gpu_geometry(pb, &g))
         return 0;
@@ -3302,6 +3330,7 @@ static void show_picture(void)
 static void gb_flip(void)
 {
     ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
+    HRESULT hr = S_OK;
     int dropped_frame = 0;
 
     if (!gb_init())
@@ -3327,8 +3356,9 @@ static void gb_flip(void)
     if (!G.back_rtv || G.minimized || dropped_frame)
         goto presented;                 /* nothing to show it in: the game runs on */
     show_picture();
-    IDXGISwapChain_Present(G.swap, G.sync, 0);
+    hr = IDXGISwapChain_Present(G.swap, G.sync, 0);
 presented:
+    gb_crash_frame(hr, G.dev, 1);       /* minimised too: the device can be lost all the same */
     G.as_3d += G.has3d_cur ? 1u : 0u;
     {
         /* GB_ASPECT_2D=auto: count the frames where the 2D state changed */
@@ -3463,7 +3493,7 @@ int gb_d3d11_reflip(void)
         sync_window();
         if (G.back_rtv) {
             show_picture();
-            IDXGISwapChain_Present(G.swap, G.sync, 0);
+            gb_crash_frame(IDXGISwapChain_Present(G.swap, G.sync, 0), G.dev, 0);
             shown = 1;
         }
     }
@@ -3474,13 +3504,12 @@ int gb_d3d11_reflip(void)
 int gb_d3d11_install(void)
 {
     /* The executor offers vertex-program batches only to a back end that
-     * takes them: with GB_VSH_GPU unset it sees no draw_program at all and
+     * takes them: with GB_VSH_GPU=0 it sees no draw_program at all and
      * transforms every batch itself, exactly as without the offer. */
     static const Nv2aBackend backend = { gb_clear_locked, gb_draw_locked, gb_flip_locked, NULL };
     static const Nv2aBackend backend_vsh = { gb_clear_locked, gb_draw_locked, gb_flip_locked,
                                               gb_draw_program_locked };
-    const char *vsh = getenv("GB_VSH_GPU");
     InitializeCriticalSectionAndSpinCount(&gb_lock, 4000);
-    nv2a_backend_register(vsh && vsh[0] && vsh[0] != '0' ? &backend_vsh : &backend);
+    nv2a_backend_register(gb_vsh_gpu_wanted() ? &backend_vsh : &backend);
     return 1;
 }

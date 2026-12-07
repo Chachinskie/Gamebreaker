@@ -135,6 +135,7 @@ set(GAME_SOURCES
     src/recomp_manual.c
     src/gb_d3d11.c          # Direct3D 11 render back end (off unless GB_D3D11 is set)
     src/gb_overlay.c        # start screen, corner mark, frame counter and screenshots over the Direct3D 11 picture
+    src/gb_crash.c          # the crash report: what is written when the game dies on a fault
     src/gb_save.c           # save folder, backups, save-write guard, log file, fatal-error box
     src/gb_pad.c            # host controllers behind the emulated pads; replaces the toolkit's xinput_device.c at link time (GB_PADS)
     src/gb_pad_logic.c      # its rules (players, mapping, settings file); tested by tests/pad_logic_test.c
@@ -144,6 +145,7 @@ set(GAME_SOURCES
     src/gb_sticky.c         # Windows' Sticky Keys shortcut off while the window is in front
     src/gb_mods.c           # the player's replacement files from the mods folder (GB_MODS, GB_MODS_DIR)
     src/gb_mouse.c          # the mouse in menus (GB_MOUSE_MENUS)
+    src/gb_rate.c           # what the game counts in steps, at step rates above 60 (GB_GAME_HZ)
     src/gb_textures.c       # mods' pictures drawn in place of game textures by fingerprint; the maker's texture dump
     src/gb_vsh_gpu.c        # the title's vertex programs on the graphics card (GB_VSH_GPU); its shader is src/gb_vsh.hlsl
     res/gamebreaker_game.rc # the program's icon and version information
@@ -172,7 +174,7 @@ add_executable(${PROJECT_NAME} WIN32
 # Defined only for the files that use it, so a new version recompiles those
 # files and not the whole game: an update then compiles only what changed.
 set(GB_VERSION "0.1.0" CACHE STRING "Version shown on the start screen")
-set_property(SOURCE src/gb_overlay.c src/gb_save.c APPEND PROPERTY
+set_property(SOURCE src/gb_overlay.c src/gb_save.c src/gb_crash.c APPEND PROPERTY
     COMPILE_DEFINITIONS "GB_VERSION_STR=\"${GB_VERSION}\"")
 # The program's version information (Properties, Details) follows it too. The
 # resource compiler drops quotes given on its command line, so the values go
@@ -208,8 +210,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     dxguid
     $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
     winmm
-    # Lets the fault handler resolve the host RIP back to the generated
-    # function's symbol, i.e. to the guest function that faulted.
+    # Lets the crash report (gb_crash.c) resolve a host address back to the
+    # generated function's symbol, i.e. to the guest function that faulted.
     dbghelp
 )
 
@@ -227,6 +229,10 @@ if(MSVC)
         # run time; port/tools/perf/rip_sample.ps1 uses it to turn sampled
         # instruction addresses into function names.
         /MAP
+        # As below: a stamp made from the program's content, and the symbols
+        # named without the folder they were built in.
+        /Brepro
+        /PDBALTPATH:gamebreaker.pdb
     )
     # The generated code files can be very large. Increase object file section limit.
     # /MP: compile this target's files in parallel, one compiler per core.
@@ -241,8 +247,14 @@ else()
         # Keep the program itself above 4 GB, as MSVC's linker does, so the
         # Xbox address space can be mapped at its usual low addresses.
         -Wl,--image-base,0x140000000 -Wl,--dynamicbase -Wl,--high-entropy-va
-        # Microsoft-format symbols (gamebreaker.pdb) for the fault handler.
+        # Microsoft-format symbols (gamebreaker.pdb) for the crash report.
         -Wl,--pdb=
+        # The program names them without the folder they were built in, which
+        # on a player's PC holds the Windows user name; the crash report looks
+        # beside the program. Its time stamp is a hash of its content, so two
+        # different builds never carry the same one.
+        -Wl,--Xlink=-pdbaltpath:gamebreaker.pdb
+        -Wl,--Xlink=-Brepro
         # Symbol map next to the executable, as /MAP does for MSVC; the
         # profiling and stall-dump tools turn addresses into names with it.
         -Wl,--Map=gamebreaker.map)

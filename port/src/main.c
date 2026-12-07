@@ -10,7 +10,7 @@
  * 4. Initialize the kernel bridge (thunk table in Xbox memory)
  * 5. Set up game file paths for I/O redirection
  * 6. Initialize the stack pointer
- * 7. Install VEH crash handler for diagnostics
+ * 7. Install the crash report and the fault handler
  * 8. Call the game's original entry point (recompiled)
  *
  * XBE Details (from the toolkit's xbe_parser output):
@@ -26,7 +26,6 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
-#include <dbghelp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -37,6 +36,7 @@
 #include <xbox/xboxrecomp.h>
 #include "nv2a_backend.h"   /* toolkit: src/kernel, on the kernel library's public include path */
 #include "gb_d3d11.h"
+#include "gb_crash.h"       /* the crash report */
 #include "gb_save.h"        /* save folder, backups, log file, fatal-error box */
 #include "gb_log.h"         /* the log for bug reports */
 #include "gb_mods.h"        /* the player's replacement files */
@@ -107,54 +107,12 @@ extern void xbe_entry_point(void);
 /* ── VEH crash handler ─────────────────────────────────────── */
 
 /*
- * Vectored Exception Handler for crash diagnostics.
+ * Vectored exception handler: the first to see every fault.
  *
- * When the recompiled game hits an access violation, this handler prints
- * the faulting address, all Xbox register values, and a native stack trace.
- * This is your primary debugging tool during bring-up.
- *
- * Customize this for your game:
- *   - Add game-specific address checks (GPU register probes, etc.)
- *   - Add dumps of game-specific globals (heap handles, state flags)
- *   - Add SEH simulation if your game uses __try/__except
+ * It answers the hardware registers that are emulated by trapping the access.
+ * A fault that nobody handles ends in the crash report (gb_crash.c), which
+ * also covers everything that is not an access violation.
  */
-/* Name the guest function a fault happened in, and recover the call chain.
- *
- * Recompiled code faults as ordinary native code, so the exception record
- * carries a host RIP and nothing else -- there is no guest program counter to
- * report, and the host address changes every build. Two things recover the
- * guest view:
- *
- *   - every generated function is a real symbol in the image (sub_005A03C0
- *     and so on), so the linker's PDB already maps host address back to guest
- *     function. dbghelp turns an anonymous RIP into that name.
- *
- *   - every lifted call pushes its guest return address onto the guest stack
- *     before jumping, so the stack still holds the chain. Scanning up from esp
- *     for values inside the code sections recovers it.
- *
- * ponytail: the stack scan is a scan, not a frame walk -- these are FPO frames
- * with no reliable ebp chain, so there is nothing to walk. It over-reports,
- * since addresses from returned-from calls linger below esp, but naming the
- * guest function is the whole question at a fault.
- *
- * Requires linking dbghelp and keeping the .pdb beside the .exe.
- */
-static void print_guest_context(void *rip)
-{
-    /* SYMBOL_INFO is variable-length: the name is written past the struct, so
-     * it must be over-allocated with MaxNameLen set to the slack. */
-    char buf[sizeof(SYMBOL_INFO) + 256];
-    SYMBOL_INFO *sym = (SYMBOL_INFO *)buf;
-    DWORD64 disp = 0;
-
-    memset(buf, 0, sizeof(buf));
-    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
-    sym->MaxNameLen = 255;
-    if (SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)rip, &disp, sym))
-        gb_log("  in %s+0x%llX\n", sym->Name, (unsigned long long)disp);
-
-}
 
 /* The emulated APU.
  *
@@ -199,27 +157,6 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         if (xbox_VehMmioFault(ep))
             return EXCEPTION_CONTINUE_EXECUTION;
 
-        gb_log("[CRASH] Access violation at RIP=0x%llX, fault addr=0x%llX (%s)\n",
-            (unsigned long long)ep->ContextRecord->Rip,
-            (unsigned long long)fault_addr,
-            ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read");
-        gb_log("  Xbox VA of fault: 0x%08X\n",
-            (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset));
-        print_guest_context((void *)ep->ContextRecord->Rip);
-
-        /*
-         * TODO: Add game-specific diagnostics here. Examples:
-         *
-         * Dump CRT heap handle:
-         *   uint32_t heap = *(uint32_t *)((uint8_t *)g_xbox_mem_offset + HEAP_HANDLE_VA);
-         *   fprintf(stderr, "  CRT heap handle: 0x%08X\n", heap);
-         *
-         * Dump game state:
-         *   uint32_t state = *(uint32_t *)((uint8_t *)g_xbox_mem_offset + GAME_STATE_VA);
-         *   fprintf(stderr, "  Game state: %u\n", state);
-         */
-
-        fflush(stderr);
     }
 
     return EXCEPTION_CONTINUE_SEARCH;
@@ -499,6 +436,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     }
 
     gb_log_header();
+    gb_crash_arm();                     /* from here on a fault leaves a report (gb_crash.c) */
     {
         extern void gb_cpu_log(void);
         gb_cpu_log();
@@ -516,11 +454,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)defaults_set;
 
     /* Install VEH handler (first handler in chain) */
-    /* Load symbols up front rather than from inside the handler: at fault
-     * time the process is already in a bad way, and SymInitialize
-     * allocates. Failure is not fatal -- the handler prints no name. */
-    SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
-    SymInitialize(GetCurrentProcess(), NULL, TRUE);
     AddVectoredExceptionHandler(1, veh_handler);
 
     /* Step 1: Load XBE */

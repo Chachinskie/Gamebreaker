@@ -1347,8 +1347,8 @@ b { font-weight: 650; }
                   </div>
                 </div>
                 <div class="row">
-                  <div class="row-text"><div class="row-label">3D on the graphics card</div><div class="row-desc">Experimental. Turn off if a picture looks wrong</div></div>
-                  <div class="row-control"><button class="toggle" role="switch" data-setting="gpuVertex" aria-checked="false" aria-label="3D on the graphics card"><span class="toggle-track"><span class="toggle-knob"></span></span></button></div>
+                  <div class="row-text"><div class="row-label">3D on the graphics card</div><div class="row-desc" data-bind="gpuVertexDesc">Turn off if a picture looks wrong</div></div>
+                  <div class="row-control"><button class="toggle" role="switch" data-setting="gpuVertex" aria-checked="true" aria-label="3D on the graphics card"><span class="toggle-track"><span class="toggle-knob"></span></span></button></div>
                 </div>
                 <div class="row">
                   <div class="row-text"><div class="row-label">Frame counter</div></div>
@@ -1734,6 +1734,7 @@ b { font-weight: 650; }
                 <div class="row-control row-buttons">
                   <button class="btn btn-small" data-open-saves>Open folder</button>
                   <button class="btn btn-small" data-restore>Restore backup</button>
+                  <button class="btn btn-small" data-save-import hidden>Import</button>
                 </div>
               </div>
               <div class="row">
@@ -2024,6 +2025,24 @@ b { font-weight: 650; }
         <button class="btn btn-quiet" data-sheet-close>Cancel</button>
       </div>
     </div>
+    <div class="sheet-state" data-sheet="saveimport" hidden>
+      <h2 class="sheet-title">Import a save</h2>
+      <p class="sheet-cost" role="status" data-bind="saveWhy" hidden></p>
+      <div class="step-actions">
+        <button class="btn btn-primary" data-save-pick>From a folder</button>
+        <button class="btn btn-quiet" data-sheet-close>Cancel</button>
+      </div>
+    </div>
+    <div class="sheet-state" data-sheet="saveconfirm" hidden>
+      <h2 class="sheet-title">Import this save?</h2>
+      <p class="sheet-cost mono" data-bind="saveFrom"></p>
+      <p class="sheet-cost" data-bind="saveDate"></p>
+      <p class="sheet-cost" data-save-replaces>Replaces the current save, which is kept as a backup first.</p>
+      <div class="step-actions">
+        <button class="btn btn-primary" data-save-import-go>Import</button>
+        <button class="btn btn-quiet" data-sheet-close>Cancel</button>
+      </div>
+    </div>
     <div class="sheet-state" data-sheet="checked" hidden>
       <h2 class="sheet-title" data-bind="checkTitle">Problems found</h2>
       <ul class="sheet-notes" data-check-list></ul>
@@ -2063,6 +2082,7 @@ b { font-weight: 650; }
       <p class="sheet-cost mono" data-bind="crashText"></p>
       <div class="step-actions">
         <button class="btn btn-primary" data-copylog>Copy logs</button>
+        <button class="btn btn-quiet" data-open-crash hidden>Open folder</button>
         <button class="btn btn-quiet" data-sheet-close>Close</button>
       </div>
     </div>
@@ -2193,7 +2213,7 @@ const S = {
   set: {
     theme: M.defaultTheme || 'system', motion: 'full', size: 'auto',
     windowMode: 'window', monitor: 0, res: 'fit', aspect: '16:9', aspect2d: 'stretch', fps: 0, gameHz: '60', vsync: true,
-    aniso: '16', msaa: '4', gpuPref: 'default', gpuVertex: false,
+    aniso: '16', msaa: '4', gpuPref: 'default', gpuVertex: true,
     skipIntro: true, pauseBg: true, songRotate: true, demoDelay: '90', rumbleOn: true, mouseMenus: false,
     smoothAudio: true, bgAudio: true, volume: 100,
     volMusic: 100, volSfx: 100, volCrowd: 100, volPlayers: 100, volCommentary: 100, commentary: true, mono: false, showFps: false, texDump: false,
@@ -2782,12 +2802,24 @@ function renderHints() {
 
 /* ------------------------------------------------------------ data binding */
 function bind(key, text) { $$(`[data-bind="${key}"]`).forEach(el => { el.textContent = text; }); }
+/* 3D on the graphics card. When one of the game's own checks fails it turns
+   the setting off for that run; the host reads why from the log of the last
+   start (LIVE.vshOff). The row stays on: the game checks again at every start. */
+const VSH_OFF = {
+  results: 'the results differed', check: 'the check could not be made', compile: 'the shader did not compile',
+  setup: 'it could not be set up', uploads: 'the uploads failed'
+};
+function gpuVertexDesc() {
+  const why = LIVE && S.set.gpuVertex && VSH_OFF[LIVE.vshOff];
+  return why ? `Last start: turned off by itself (${why})` : 'Turn off if a picture looks wrong';
+}
 function summaries() {
   padSvg.dataset.turbo = S.set.preset === 'original' ? 'ls' : 'lb';
   bind('presetDesc', S.set.preset === 'original' ? 'Third turbo on left stick click' : 'Third turbo on LB');
   bind('resLabel', { 1: '640 \u00d7 480', 2: '1280 \u00d7 960', 3: '1920 \u00d7 1440', 4: '2560 \u00d7 1920', fit: 'Native' }[S.set.res]);
   bind('aspectDesc', S.chosen.has('aspect') ? '' : 'Matches the display');
   bind('resDesc', lowGpu() && !S.chosen.has('res') ? 'Set for integrated graphics' : 'Multiples of 640 × 480');
+  bind('gpuVertexDesc', gpuVertexDesc());
   // Menus and HUD only differ from 4:3 when the shape is wider.
   const flat = S.set.aspect === '4:3';
   const r2d = $('[data-row="aspect2d"]');
@@ -2805,6 +2837,7 @@ function summaries() {
   // for the game's side in the live launcher (CHEATS_READY).
   // Mouse in menus: the row is hidden until the feature is ready to offer.
   $$('[data-mouse-row]').forEach(r => { r.hidden = !MOUSE_MENUS_READY; });
+  $$('[data-save-import]').forEach(b => { b.hidden = !SAVE_IMPORT_READY; });
   const cheatsBuilt = !LIVE || CHEATS_READY;
   $$('[data-cheats-master], [data-unlock-row]').forEach(r => {
     r.classList.toggle('row-off', !cheatsBuilt);
@@ -2844,6 +2877,9 @@ const CHEATS_READY = true;
    hidden. host.ps1's $script:MouseMenusReady must say the same, or Play passes
    nothing whatever the saved setting says. */
 const MOUSE_MENUS_READY = false;
+/* Importing a save (Settings, Advanced) is offered. False: its button is hidden.
+   host.ps1's $script:SaveImportReady must say the same: it refuses the requests. */
+const SAVE_IMPORT_READY = true;
 function setSetting(key, value) {
   S.set[key] = value;
   chose(key);
@@ -4012,6 +4048,8 @@ function onEngine(o) {
     case 'backups': onBackups(o); break;
     case 'restored': if (S.sheetOpen) closeSheet(); toast(o.ok ? 'Save restored' : o.text, o.ok ? 'ok' : 'info'); break;
     case 'saves': if (!o.ok) toast(o.text, 'info'); break;
+    case 'saveinspect': onSaveInspect(o); break;
+    case 'saveimported': L.saveToken = ''; if (S.sheetOpen) closeSheet(); toast(o.text, o.ok ? 'ok' : 'info'); break;
     case 'update': onUpdate(o); break;
     case 'checkfiles': onCheckFiles(o); break;
     case 'movepick':
@@ -4195,20 +4233,39 @@ function initLive() {
   renderTools();
   if (LIVE.installed && /play/.test(LIVE.auto || '') && !LIVE.lastGame) setTimeout(autoStep, 2500);
   // After the game: its own fatal error (found in its log by the host; the exit
-  // code says nothing), or an early exit with an error code.
-  if (LIVE.lastGame && LIVE.lastGame.fatal)
-    setTimeout(() => { bind('crashText', LIVE.lastGame.fatal); showSheet('crash'); }, 1600);
-  else if (LIVE.lastGame && LIVE.lastGame.code && LIVE.lastGame.secs < 15)
-    setTimeout(() => toast(`The game closed after ${LIVE.lastGame.secs} s (exit code ${LIVE.lastGame.code})`, 'info'), 1600);
+  // code says nothing), a crash, or an exit with an error code.
+  const ended = lastGameText(LIVE.lastGame);
+  if (ended) setTimeout(() => {
+    bind('crashText', ended);
+    $('[data-open-crash]').hidden = !(LIVE.lastGame.crash && LIVE.lastGame.crash.file);
+    showSheet('crash');
+  }, 1600);
+}
+/* What the error sheet says, '' when the game ended well. The exit code arrives
+   signed; Windows' codes are read as unsigned hex. */
+const DEVICE_LOST = {
+  '887A0005': 'The graphics card was removed, or its driver was replaced.',
+  '887A0006': 'The graphics driver stopped responding.',
+  '887A0007': 'The graphics driver was reset.',
+  '887A0020': 'The graphics driver had an internal error.'
+};
+function lastGameText(g) {
+  if (!g) return '';
+  if (g.fatal) return g.fatal;
+  const c = g.crash, code = c ? c.code : (g.code >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  if (!c) return g.code ? `The game closed with exit code 0x${code}.` : '';
+  const what = (/^graphics device lost/.test(c.what) && DEVICE_LOST[code]) || `${c.what.charAt(0).toUpperCase()}${c.what.slice(1)}.`;
+  return `${what} Exit code 0x${code}.`;
 }
 /* Saves: open the folder, restore a dated backup (saves\backups\yyyy-mm-dd_hhmmss). */
 function backupLabel(name) {
-  const m = /^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)(_before-unlock|_mods-changed)?$/.exec(name);
+  const m = /^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)(_before-unlock|_mods-changed|_before-import)?$/.exec(name);
   if (!m) return name;
   const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
   const when = d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   if (m[7] === '_before-unlock') return `${when}, before unlock`;
   if (m[7] === '_mods-changed') return `${when}, before mods changed`;
+  if (m[7] === '_before-import') return `${when}, before import`;
   return when;
 }
 function onBackups(o) {
@@ -4218,14 +4275,35 @@ function onBackups(o) {
   host.innerHTML = list.map(n => `<button class="btn btn-small" data-backup="${esc(n)}">${esc(backupLabel(n))}</button>`).join('');
   showSheet('restore');
 }
+/* Import a save: the host finds and checks it (setup\saves_lib.ps1), and gives
+   the token the import is asked for with. A refusal is shown on the sheet, so
+   another folder can be chosen. */
+function saveWhy(text) { bind('saveWhy', text); $('[data-bind="saveWhy"]').hidden = !text; }
+function onSaveInspect(o) {
+  if (o.cancelled) return;
+  if (!o.ok) { saveWhy(o.text); showSheet('saveimport'); return; }
+  L.saveToken = o.token;
+  bind('saveFrom', o.path);
+  bind('saveDate', new Date(o.date).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }));
+  $('[data-save-replaces]').hidden = !o.replaces;
+  showSheet('saveconfirm');
+}
 document.addEventListener('click', e => {
   if (!LIVE) { if (e.target.closest('[data-change-folder]')) toast('Mockup: a folder picker would open here.'); return; }
   if (e.target.closest('[data-change-folder]')) { if (!S.busy) send('live:folder'); return; }
   if (e.target.closest('[data-copylog]')) { send('live:copylog'); return; }
+  if (e.target.closest('[data-open-crash]')) { send('live:opencrash'); return; }
   if (e.target.closest('[data-open-saves]')) { send('live:opensaves'); return; }
   if (e.target.closest('[data-open-shots]')) { send('live:openshots'); return; }
   if (e.target.closest('[data-open-dump]')) { send('live:opendump'); return; }
   if (e.target.closest('[data-restore]')) { send('live:backups'); return; }
+  if (e.target.closest('[data-save-import]')) {
+    if (L.moving) toast('Moving the game folder', 'info');
+    else if (!S.busy) { saveWhy(''); showSheet('saveimport'); }
+    return;
+  }
+  if (e.target.closest('[data-save-pick]')) { saveWhy(''); send('live:savepick:folder'); return; }
+  if (e.target.closest('[data-save-import-go]')) { if (L.saveToken) { const t = L.saveToken; L.saveToken = ''; send('live:saveimport:' + t); } return; }
   const bk = e.target.closest('[data-backup]');
   if (bk) { L.restoreName = bk.dataset.backup; bind('restoreTitle', 'Restore the save from ' + backupLabel(L.restoreName)); sheetState('confirm'); return; }
   if (e.target.closest('[data-restore-go]')) { if (L.restoreName) send('live:restore:' + L.restoreName); return; }

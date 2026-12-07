@@ -26,6 +26,7 @@
 void gb_sticky_window(int background);
 void gb_sticky_focus(int in_front);
 void gb_sticky_shutdown(void);
+int  gb_sticky_restore_nowait(void);
 
 
 typedef BOOL (*sk_get_fn)(DWORD *flags);
@@ -209,5 +210,22 @@ void gb_sticky_shutdown(void)
         DeleteFileA(s_marker);
     }
     LeaveCriticalSection(&s_lock);
+}
+
+/* The same after a crash (gb_crash.c), without waiting: the thread that
+ * crashed may hold the lock for ever. Returns 0 when it does; the next start
+ * of the game then puts the shortcut back. */
+int gb_sticky_restore_nowait(void)
+{
+    if (!s_lock_ready)                  /* never used: nothing to put back */
+        return 1;
+    if (!TryEnterCriticalSection(&s_lock))
+        return 0;
+    if (s_off && shortcut_on()) {
+        s_off = 0;
+        DeleteFileA(s_marker);
+    }
+    LeaveCriticalSection(&s_lock);
+    return 1;
 }
 

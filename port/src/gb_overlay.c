@@ -192,6 +192,11 @@ void gb_overlay_note_movie(const char *base)
     InterlockedExchange(&ov_any_movie, 1);
 }
 
+int gb_overlay_movie_class(void)
+{
+    return (int)ov_movie_class;
+}
+
 unsigned gb_overlay_start_left_ms(void)
 {
     LARGE_INTEGER c, f;
@@ -216,8 +221,9 @@ static ID3DBlob *ov_compile(const char *entry, const char *target)
     ID3DBlob *code = NULL, *err = NULL;
     HRESULT hr = D3DCompile(OV_HLSL, sizeof OV_HLSL - 1, "gb_overlay", NULL, NULL, entry, target, 0, 0, &code, &err);
     if (FAILED(hr)) {
+        char msg[300];
         gb_log("[D3D11] overlay shader %s: %s\n", entry,
-                err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?");
+               gb_log_shader_message(err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "?", msg, sizeof msg));
         if (err) ID3D10Blob_Release(err);
         return NULL;
     }

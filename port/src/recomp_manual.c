@@ -55,6 +55,7 @@ typedef void (*recomp_func_t)(void);
 #include "gb_overlay.h"            /* the movie being played, the start screen */
 #include "gb_log.h"                /* the log for bug reports */
 #include "gb_mods.h"               /* the player's replacement files */
+#include "gb_rate.h"               /* what the game counts in steps, above 60 a second */
 int gb_d3d11_reflip(void);           /* gb_d3d11.c: show the start screen while the boot waits */
 
 /* Thread-local in the runtime; a plain extern would read the wrong copy. */
@@ -2005,6 +2006,7 @@ static void gb_KeSetTimerEx(void)
     g_eax = ret_eax;
 }
 
+
 /* ── Manual function overrides ─────────────────────────────── */
 
 /*
@@ -2051,6 +2053,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
      */
 
+    {
+        recomp_func_t r = gb_rate_lookup(xbox_va);   /* NULL at 60 and below */
+        if (r)
+            return r;
+    }
     /* Kernel imports are called through synthetic addresses at 0xFE000000+,
      * read from the import table, so only those can match. */
     if (xbox_va >= 0xFE000000u
@@ -2787,6 +2794,7 @@ void sub_00203C40(void)
 {
     int ahead;
 
+    gb_rate_step();
     if (!gb_drop_on()) {
         sub_00203C40_gen();
         return;

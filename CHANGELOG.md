@@ -3,7 +3,36 @@
 What changes for a player in each release, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.2.0 - 2026-12-06
+
+- Updating from 0.1.3 compiles only the changed files, in under a minute.
+  Updating from an older version rebuilds the whole game once, about three to
+  four minutes. Your settings, saves and mods are kept.
+- Frame rate 120: the players' moves (shots, steals, tricks, passes, dunks,
+  rebounds), the blends between them, the way they sway while standing and
+  their walk onto the court before tip-off take as long as at 60. Before, they
+  played about twice as fast.
+- Frame rate 120: the crowd, the nets, the camera shake, the ball's trail, the
+  points and pulses of the score display, and the highlights of menus keep the
+  speed they have at 60. Before, they ran up to twice as fast.
+- When the game stops on an error, it now writes a short crash report to the
+  logs folder; the launcher says what happened, and Copy logs includes the
+  report.
+- When the graphics driver is reset during play, the game now ends with a crash
+  report. Before, it ran on behind a picture that no longer changed.
+- Settings, Advanced, Saves: Import brings in a save from an Xbox or from
+  another install; the current save is backed up first.
+- "3D on the graphics card" in Settings, Display is now on by default, for
+  everyone who has not changed it. It lowers the processor's load and helps 120
+  frames a second hold. The game still checks the card against the processor at
+  every start, and now also the first time each kind of 3D work appears, and
+  turns the setting off by itself for that run if they differ; the launcher
+  then says why. If a picture looks wrong, turn it off.
+- The log for bug reports names the graphics driver's version and whether 3D
+  ran on the graphics card.
+- Copy logs is shorter after a setup that finished: it keeps setup's own lines
+  and leaves out the tools' output, which stays in the logs folder. A setup
+  that stopped is still copied whole.
 
 ## 0.1.3 - 2026-11-28
 

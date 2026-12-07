@@ -156,6 +156,7 @@ static int same_file(const char *a, const char *b)
  * (gamebreaker.exe 2> run.txt): then stderr is left alone and gb_log()
  * writes there as well, so the full output is one redirection away. */
 static FILE *s_short;                       /* game.log, when it is not stderr */
+static int s_redirected = GB_LOG_OWN_FILE;
 
 void gb_log_init(void)
 {
@@ -165,14 +166,17 @@ void gb_log_init(void)
     char d[MAX_PATH], prev[MAX_PATH];
 
     if (type == FILE_TYPE_DISK) {           /* redirected by whoever started it: name it, change nothing */
+        s_redirected = GB_LOG_FILE_GIVEN;
         if (!GetFinalPathNameByHandleA(h, s_log, sizeof s_log, FILE_NAME_NORMALIZED))
             s_log[0] = 0;
         else if (!strncmp(s_log, "\\\\?\\", 4))
             memmove(s_log, s_log + 4, strlen(s_log + 4) + 1);
         return;
     }
-    if (type == FILE_TYPE_PIPE || type == FILE_TYPE_CHAR)
-        return;                             /* someone reads it live */
+    if (type == FILE_TYPE_PIPE || type == FILE_TYPE_CHAR) {
+        s_redirected = GB_LOG_LIVE;         /* someone reads it live */
+        return;
+    }
     if (dir && dir[0])
         snprintf(d, sizeof d, "%s", dir);
     else {
@@ -184,7 +188,15 @@ void gb_log_init(void)
     snprintf(prev, sizeof prev, "%s\\game.prev.log", d);
     if (is_file(s_log))
         MoveFileExA(s_log, prev, MOVEFILE_REPLACE_EXISTING);
-    s_short = fopen(s_log, "w");
+    /* Emptied here and then written in append mode, so every write goes to the
+     * end of the file: the crash report adds its line through a handle of its
+     * own (gb_crash.c), and a later write must not land on top of it. */
+    {
+        FILE *empty = fopen(s_log, "w");
+        if (empty)
+            fclose(empty);
+    }
+    s_short = fopen(s_log, "a");
     if (!s_short)
         s_log[0] = 0;
     if (freopen("NUL", "w", stderr))
@@ -203,6 +215,25 @@ void gb_log(const char *fmt, ...)
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+}
+
+const char *gb_log_shader_message(const char *msg, char *out, size_t size)
+{
+    size_t n = 0;
+
+    while (*msg) {
+        const char *end = msg + strcspn(msg, "\n"), *from = msg, *p;
+        for (p = msg; p < end; p++)
+            if (*p == '\\')
+                from = p + 1;
+        if (n && from < end && n + 1 < size)
+            out[n++] = ' ';
+        while (from < end && n + 1 < size)
+            out[n++] = *from++;
+        msg = *end ? end + 1 : end;
+    }
+    out[n] = 0;
+    return out;
 }
 
 const char *gb_log_user_path(const char *path, char *out, size_t size)
@@ -274,6 +305,11 @@ void gb_log_header(void)
 const char *gb_log_path(void)
 {
     return s_log;
+}
+
+int gb_log_redirected(void)
+{
+    return s_redirected;
 }
 
 /* ── the save folder and its backups ──────────────────────── */
@@ -459,6 +495,15 @@ void gb_save_write_end(void)
 int gb_save_writing(void)
 {
     return s_writing > 0;
+}
+
+/* For the crash report: a save being written may finish. It logs nothing and
+ * takes no lock; when the thread that crashed is the one writing, it waits
+ * the whole time. */
+void gb_save_wait_idle(unsigned long ms)
+{
+    if (s_writing > 0 && s_idle)
+        WaitForSingleObject(s_idle, (DWORD)ms);
 }
 
 void gb_save_before_exit(const char *why)
