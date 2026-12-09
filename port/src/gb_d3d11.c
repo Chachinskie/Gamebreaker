@@ -3338,6 +3338,50 @@ static void gb_draw(const Nv2aSurface *s, const Nv2aBatch *b)
  * transforms it and calls gb_draw as without this. A flat batch (menus, HUD,
  * text, films) always goes that way, so everything gb_draw does with flat
  * batches is untouched. */
+/* Opt-in, bounded capture of the legacy vertex programs on skin draws.
+ * This does not change any geometry, rendering, or shader state. */
+static void gb_skin_normal_trace(const Nv2aProgramBatch *pb, uint32_t flags, uint64_t tex0_hash)
+{
+    static int enabled = -1;
+    static uint64_t seen[6];
+    static unsigned count;
+    uint64_t signature;
+    unsigned i, j, k, last;
+    float a[4];
+    if (enabled < 0) {
+        const char *e = getenv("GB_NORMAL_TRACE");
+        enabled = e && !strcmp(e, "1");
+    }
+    if (!enabled || ((flags >> 8) & 7u) != 1u || count >= 6 || pb->start_slot >= 136u)
+        return;
+    last = pb->start_slot;
+    while (last < 135u && !(pb->program[last][3] & 1u)) ++last;
+    signature = hash_bytes((const uint8_t *)&pb->program[pb->start_slot],
+                           (last - pb->start_slot + 1u) * sizeof pb->program[0]) ^ pb->arrays;
+    for (i = 0; i < count; ++i) if (seen[i] == signature) return;
+    seen[count++] = signature;
+    gb_log("[NORMALTRACE] capture=%u frame=%u hash=%016llx arrays=%04x start=%u last=%u count=%u prim=%u\n",
+           count, G.frame, (unsigned long long)tex0_hash, (unsigned)pb->arrays,
+           (unsigned)pb->start_slot, last, (unsigned)pb->count, (unsigned)pb->prim);
+    for (i = pb->start_slot; i <= last; ++i)
+        gb_log("[NORMALTRACE] p%u %08x %08x %08x %08x\n", i,
+               pb->program[i][0], pb->program[i][1], pb->program[i][2], pb->program[i][3]);
+    for (i = 0; i < 192u; ++i)
+        gb_log("[NORMALTRACE] c%u %.9g %.9g %.9g %.9g\n", i,
+               pb->constants[i][0], pb->constants[i][1], pb->constants[i][2], pb->constants[i][3]);
+    for (j = 0; j < pb->count && j < 12u; ++j) {
+        for (k = 0; k < j; ++k) if (pb->indices[k] == pb->indices[j]) break;
+        if (k < j) continue;
+        for (i = 0; i < 16u; ++i) {
+            if ((pb->arrays >> i) & 1u) nv2a_backend_fetch_attr(i, pb->indices[j], a);
+            else memcpy(a, pb->current[i], sizeof a);
+            gb_log("[NORMALTRACE] v%u a%u %.9g %.9g %.9g %.9g\n",
+                   (unsigned)pb->indices[j], i, a[0], a[1], a[2], a[3]);
+        }
+    }
+    gb_log("[NORMALTRACE] end capture=%u\n", count);
+}
+
 static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 {
     const Nv2aRenderState *rs = pb->state;
@@ -3387,6 +3431,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
             gb_log("[MATERIALS] surface class %u active\n", (flags >> 8) & 7u);
         }
     }
+    gb_skin_normal_trace(pb, flags, tex0_hash);
     if (!gb_vsh_gpu_bind(pb, &g, t->w, t->h, su, sv))
         return 0;                                    /* the processor draws it (and every batch after, if the check failed) */
 
