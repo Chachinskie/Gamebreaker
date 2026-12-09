@@ -252,6 +252,7 @@ static struct {
     uint32_t scene_frame, panel_frame;   /* the frame each last moved */
     int scene_seen, panel_seen;          /* each has moved at least once */
     int panel_only;                      /* a menu panel's 3D view is the only one in use: its 3D is no 3D scene */
+    unsigned view_material;             /* curated HD stage material */
     uint64_t view_hash0;                 /* texture_view: the level-0 hash of the texture it returned, 0 none */
     int view_repl;                       /* texture_view: it returned a mod's picture */
     int texmods;                         /* gb_textures.c has pictures or dumps */
@@ -1000,7 +1001,8 @@ static const char GB_HLSL[] =
 "    float4 fc0;\n"            /* SET_SPECULAR_FOG_FACTOR 0 and 1 */
 "    float4 fc1;\n"
 "    float4 fogc;\n"           /* fog colour */
-"    uint4  misc;\n"           /* alpha func (0 off, 1..8), alpha ref, flags, clip-plane modes */
+"    uint4  misc;\n"
+"    float4 material_view;\n"           /* alpha func (0 off, 1..8), alpha ref, flags, clip-plane modes */
 "};\n"                         /* flags: 1 combiners, 2 stage 0 texture (no combiners), 16<<i stage i bound */
 "Texture2D t0 : register(t0); Texture2D t1 : register(t1);\n"
 "Texture2D t2 : register(t2); Texture2D t3 : register(t3);\n"
@@ -1052,6 +1054,43 @@ static const char GB_HLSL[] =
 "        if (ge ? tc[j] >= 0.0 : tc[j] < 0.0) kill = true;\n"
 "    }\n"
 "    return kill;\n"
+"}\n"
+"// Camera-space approximation: legacy geometry is already lit, so only add\n"
+"// bounded micro-surface and reflection response, not a second full light.\n"
+"float3 gb_surface(VO i, float3 base, uint kind) {\n"
+"    float2 uv=i.tc0.xy/(i.tc0.w!=0.0 ? i.tc0.w : 1.0);\n"
+"    float w=1.0/max(i.pos.w,0.000001);\n"
+"    float2 xy=(i.pos.xy*material_view.xy*2.0-1.0)*float2(material_view.z,-1.0);\n"
+"    float3 pos=float3(xy*w,w);\n"
+"    float3 dx=ddx(pos), dy=ddy(pos);\n"
+"    float3 crossN=cross(dx,dy);\n"
+"    float3 n=crossN*rsqrt(max(dot(crossN,crossN),1e-20));\n"
+"    if (n.z>0.0) n=-n;\n"
+"    float3 v=-pos*rsqrt(max(dot(pos,pos),1e-20));\n"
+"    float3 l=normalize(float3(-0.45,0.65,-0.65));\n"
+"    float3 halfV=normalize(l+v);\n"
+"    float freq=kind==2u?180.0:kind==3u?160.0:220.0;\n"
+"    float2 p=uv*freq;\n"
+"    float fade=1.0-smoothstep(0.18,0.65,max(length(ddx(p)),length(ddy(p))));\n"
+"    float sx=sin(p.x*6.2831853), sy=sin(p.y*6.2831853);\n"
+"    float grain=sin((p.x+p.y)*4.31+sin(p.x*2.13)*1.7)*sin((p.x-p.y)*3.7);\n"
+"    float micro=kind==2u?sx*sy:grain;\n"
+"    float rough=kind==1u?0.46:kind==2u?0.85:kind==3u?0.72:kind==4u?0.60:0.92;\n"
+"    float strength=kind==1u?0.026:kind==2u?0.065:kind==3u?0.10:0.04;\n"
+"    // Screen derivatives approximate macro surface orientation. Fade\n"
+"    // micro-detail with projected texel footprint to suppress shimmer.\n"
+"    float ndh=saturate(dot(n,halfV));\n"
+"    float ndl=saturate(dot(n,l));\n"
+"    float ndv=saturate(dot(n,v));\n"
+"    float gloss=lerp(96.0,8.0,rough);\n"
+"    float fresnel=0.04+0.16*pow(1.0-ndv,5.0);\n"
+"    float spec=pow(ndh,gloss)*ndl*fresnel*(kind==1u?1.8:kind==4u?0.9:0.30);\n"
+"    float3 color=max(base,0.0);\n"
+"    float3 linear=color*color;\n"
+"    linear*=1.0+micro*strength*fade;\n"
+"    // Legacy diffuse/specular are retained; added lobe is restrained.\n"
+"    linear+=spec*float3(1.0,0.96,0.90)*smoothstep(0.015,0.12,max(color.r,max(color.g,color.b)));\n"
+"    return sqrt(saturate(linear));\n"
 "}\n"
 "#ifdef GB_A2C\n"
 "float4 ps(VO i, out uint cov : SV_Coverage) : SV_Target {\n"
@@ -1152,6 +1191,8 @@ static const char GB_HLSL[] =
 "        else if (f == 7u) keep = a >= r;\n"
 "        if (!keep) discard;\n"
 "    }\n"
+"    uint material_kind=(flags >> 8u)&7u;\n"
+"    if (material_kind != 0u) c.rgb=gb_surface(i,c.rgb,material_kind);\n"
 "    return c;\n"
 "}\n"
 "struct PO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -1215,6 +1256,7 @@ typedef struct {
     uint32_t fin[4];
     float    fc0[4], fc1[4], fogc[4];
     uint32_t misc[4];
+    float material_view[4];
 } GbConstants;
 
 static ID3DBlob *compile_with(const char *entry, const char *target, const D3D_SHADER_MACRO *defs)
@@ -2433,6 +2475,83 @@ static void texture_mods(GbTexture *c, const Nv2aTexture *t, const uint8_t *raw,
 /* The view to sample for this batch's texture, or NULL to draw untextured.
  * *levels_out: the view's mip levels (1 for a render target). G.view_repl:
  * the view is a mod's picture (its levels are all the picture's). */
+/* Only known, reviewed texture fingerprints are eligible. Never classify
+ * from RGB skin tone or apply to an unrecognized texture. */
+static unsigned gb_material_kind(uint64_t fp)
+{
+    static int enabled=-1;
+    if (enabled<0) {
+        const char *e=getenv("GB_MATERIALS");
+        enabled=e && !strcmp(e,"1");
+        if (enabled) gb_log("[MATERIALS] experimental surface response enabled\n");
+    }
+    if (!enabled) return 0;
+    switch(fp) {
+    case 0x00ccb25c949e769cull:
+    case 0x5cd037153772243bull:
+    case 0x7750ccc43fc7d5f2ull:
+    case 0x88e17cbfab430f22ull:
+    case 0xd369e3b311177910ull:
+    case 0xf73c3ba842cb2c2eull:
+    case 0x68f2ba25403dba11ull:
+    case 0x0e97bb074798af6aull:
+    case 0x3151ec2df91f075eull:
+    case 0x368eaf91e17564faull:
+    case 0x407acf51b397b567ull:
+    case 0x61e94e66265e59bfull:
+    case 0x8d397e613cf3a59eull:
+    case 0xac145371e5bd4b21ull:
+    case 0xb6cd8cb4cd9e23e1ull:
+    case 0xbe6adbf4c29ba8baull:
+    case 0xc05f158aaff14ae6ull:
+    case 0xcbe24ce058a54cdfull:
+    case 0xd51b456e23c54beaull:
+    case 0xe1698f8b49ac86acull:
+    case 0xe2419fb719b85e8eull:
+    case 0xed7097b7739ab1d6ull:
+    case 0xee54375ffb59dd22ull:
+    case 0xfb03db892965d31eull:
+    case 0x6476664f6b97b9b1ull:
+    case 0xaa270317c2d131dbull:
+    case 0xc69fd1ef363eb47bull:
+        return 1;
+    case 0x36c7a9b8a4b45991ull:
+    case 0x44872264556a7f85ull:
+    case 0xa118c86a9aeb521aull:
+    case 0xc05222532dbf237eull:
+    case 0xe2c97833edf1e571ull:
+    case 0xfea2a587a86db992ull:
+    case 0x2274bf55a95ebffaull:
+    case 0x92c3252b392df8baull:
+    case 0x61a9d12d8f472fdbull:
+    case 0x929b1bf357a637f7ull:
+    case 0xa0ba42727197049full:
+    case 0xb95189a639ae75ecull:
+    case 0xf2b2b11ffbdc56c6ull:
+        return 2;
+    case 0x141ba7b2e29351e2ull:
+        return 3;
+    case 0x25a215bbb5850360ull:
+    case 0x3a3fdeb63dfaec28ull:
+    case 0x3d85050d7ef4600full:
+    case 0x401ebbfa26fd06bbull:
+    case 0x82b19ee3bfffbb65ull:
+    case 0xcfd612c12a06158aull:
+    case 0x5c33a5618e31052full:
+    case 0xd455af98f22e56e3ull:
+    case 0x0049a5f4cf11c6deull:
+    case 0x8c370133baf1464bull:
+    case 0xabf613ce8ff9d24full:
+        return 4;
+    case 0xbfe1843ca49c34efull:
+    case 0x420de76a25664ffcull:
+    case 0xc67bd8c5d6b2ee04ull:
+    case 0xd25b6890b17e976cull:
+        return 5;
+    default: return 0;
+    }
+}
+
 static ID3D11ShaderResourceView *texture_view(const Nv2aTexture *t, const GbTarget *drawing_into,
                                               uint32_t *levels_out)
 {
@@ -2445,6 +2564,7 @@ static ID3D11ShaderResourceView *texture_view(const Nv2aTexture *t, const GbTarg
     *levels_out = 1;
     G.view_hash0 = 0;
     G.view_repl = 0;
+    G.view_material = 0;
     if (!t->width || !t->height || t->width > 4096 || t->height > 4096)
         return NULL;
     /* A surface this back end has drawn into recently, used as a texture:
@@ -2504,6 +2624,7 @@ static ID3D11ShaderResourceView *texture_view(const Nv2aTexture *t, const GbTarg
         G.view_hash0 = c->hash0;
         if (c->rsrv) {
             G.view_repl = 1;
+            G.view_material = gb_material_kind(c->fp);
             *levels_out = c->rlevels;
             return c->rsrv;
         }
@@ -2552,6 +2673,7 @@ static ID3D11ShaderResourceView *texture_view(const Nv2aTexture *t, const GbTarg
     G.view_hash0 = c->hash0;
     if (c->rsrv) {
         G.view_repl = 1;
+            G.view_material = gb_material_kind(c->fp);
         *levels_out = c->rlevels;
         return c->rsrv;
     }
@@ -2851,8 +2973,10 @@ static void combiner_state(const Nv2aBatchExt *x, const GbTarget *t, int flat,
             continue;
         if ((srv[st] = texture_view(tx, t, &lv)) == NULL)
             continue;                   /* unreadable: reads white, as on the CPU path */
-        if (st == 0)
+        if (st == 0) {
             *tex0_hash = G.view_hash0;
+            if (flat != 1) *flags |= G.view_material << 8;
+        }
         smp[st] = sampler_state(tx, G.view_repl ? lv | GB_LEVELS_REPL : flat || G.ab_off ? 1 : lv);
         if (G.tex_q && !flat) {
             if (lv > 1) G.st_tex_mip++; else G.st_tex_one3d++;
@@ -2971,10 +3095,25 @@ static void gb_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         su[0] = 1.0f / (float)b->texture->width;
         sv[0] = 1.0f / (float)b->texture->height;
         flags |= 2;
+        if (flat != 1) flags |= G.view_material << 8;
     }
     kb.misc[0] = rs->alpha_test_enable ? (uint32_t)compare(rs->alpha_func) : 0;
     kb.misc[1] = rs->alpha_ref & 0xFF;
+    /* Do not change blended overlays, UI or depthless passes. */
+    if (!d || !rs->depth_test_enable || !rs->depth_write || flat == 1)
+        flags &= ~(7u << 8);
     kb.misc[2] = flags;
+    kb.material_view[0] = 1.0f / (float)t->rw;
+    kb.material_view[1] = 1.0f / (float)t->rh;
+    kb.material_view[2] = (float)t->rw / (float)t->rh;
+    if ((flags >> 8) & 7u) {
+        static unsigned seen;
+        unsigned bit = 1u << ((flags >> 8) & 7u);
+        if (!(seen & bit)) {
+            seen |= bit;
+            gb_log("[MATERIALS] surface class %u active\n", (flags >> 8) & 7u);
+        }
+    }
 
     /* Surface pixels and 1/w back to clip space: (x, y, z) * w with w itself,
      * so the GPU's divide lands on the same pixel and depth and interpolates
@@ -3149,7 +3288,21 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     combiner_state(x, t, flat, srv, smp, su, sv, &kb, &flags, &tex0_hash);
     kb.misc[0] = rs->alpha_test_enable ? (uint32_t)compare(rs->alpha_func) : 0;
     kb.misc[1] = rs->alpha_ref & 0xFF;
+    /* Do not change blended overlays, UI or depthless passes. */
+    if (!d || !rs->depth_test_enable || !rs->depth_write || flat == 1)
+        flags &= ~(7u << 8);
     kb.misc[2] = flags;
+    kb.material_view[0] = 1.0f / (float)t->rw;
+    kb.material_view[1] = 1.0f / (float)t->rh;
+    kb.material_view[2] = (float)t->rw / (float)t->rh;
+    if ((flags >> 8) & 7u) {
+        static unsigned seen;
+        unsigned bit = 1u << ((flags >> 8) & 7u);
+        if (!(seen & bit)) {
+            seen |= bit;
+            gb_log("[MATERIALS] surface class %u active\n", (flags >> 8) & 7u);
+        }
+    }
     if (!gb_vsh_gpu_bind(pb, &g, t->w, t->h, su, sv))
         return 0;                                    /* the processor draws it (and every batch after, if the check failed) */
 
