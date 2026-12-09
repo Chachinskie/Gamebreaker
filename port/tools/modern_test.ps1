@@ -40,6 +40,12 @@ else { Remove-Item Env:GB_MATERIAL_MAP -ErrorAction SilentlyContinue }
 $exe=Join-Path $root "port\build-mingw\gamebreaker.exe"
 $log=Join-Path $root "logs\game.log"
 if (-not (Test-Path $exe)) { "Executable missing" | Add-Content $report; throw "Executable missing: $exe" }
+$captureDir=Join-Path $out "mesh_captures"
+New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
+$capture=Join-Path $captureDir ("character_"+(Get-Date -Format "yyyyMMdd_HHmmss_fff")+".gbm")
+$env:GB_MESH_CAPTURE=if ($Profile -eq "Modern") { "1" } else { "0" }
+$env:GB_MESH_CAPTURE_FILE=$capture
+"GB_MESH_CAPTURE=$env:GB_MESH_CAPTURE" | Add-Content $report
 $started=Get-Date
 Write-Host "Play a match, note FPS, take a screenshot, then close the game."
 try {
@@ -50,9 +56,17 @@ try {
 }
 if ((Test-Path $log) -and ((Get-Item $log).LastWriteTime -ge $started.AddSeconds(-2))) {
     "--- Relevant runtime log ---" | Add-Content $report
-    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|GEOMETRY|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
+    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|GEOMETRY|MESH|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
     "--- Last 40 log lines ---" | Add-Content $report
     Get-Content $log -Tail 40 | Add-Content $report
 } else { "No fresh runtime log found." | Add-Content $report }
+if ($env:GB_MESH_CAPTURE -eq "1") {
+    if (Test-Path $capture) {
+        try {
+            & py -3.12 (Join-Path $root "port\tools\export_character_mesh.py") $capture 2>&1 | Tee-Object -FilePath $report -Append
+            "Mesh exporter exit: $LASTEXITCODE" | Add-Content $report
+        } catch { "Mesh exporter error: $_" | Add-Content $report }
+    } else { "[MESH] No capture produced; play a match for longer." | Add-Content $report }
+}
 Write-Host "Diagnostic report: $report"
 Get-Content $report -Tail 35
