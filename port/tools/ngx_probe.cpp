@@ -21,7 +21,7 @@ int main()
         DXGI_ADAPTER_DESC1 desc = {};
         if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE &&
             !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            std::wprintf(L"GPU: %ls\n", desc.Description);
+            std::printf("GPU: %ls\n", desc.Description);
             break;
         }
         adapter->Release();
