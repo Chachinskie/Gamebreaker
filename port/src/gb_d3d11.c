@@ -1011,9 +1011,10 @@ static const char GB_HLSL[] =
 "struct VI { float4 pos : POSITION; float4 col : COLOR0; float4 spec : COLOR1; float fog : FOG;\n"
 "            float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1; float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3; };\n"
 "struct VO { float4 pos : SV_Position; float4 col : COLOR0; float4 spec : COLOR1; float fog : FOG;\n"
-"            float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1; float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3; };\n"
+"            float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1; float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3;\n"
+"            float4 skinNormal : TEXCOORD4; };\n"
 "VO vs(VI i) { VO o; o.pos = i.pos; o.col = i.col; o.spec = i.spec; o.fog = i.fog;\n"
-"    o.tc0 = i.tc0; o.tc1 = i.tc1; o.tc2 = i.tc2; o.tc3 = i.tc3; return o; }\n"
+"    o.tc0 = i.tc0; o.tc1 = i.tc1; o.tc2 = i.tc2; o.tc3 = i.tc3; o.skinNormal = float4(0,0,0,0); return o; }\n"
 "float mapin(float x, uint b) {\n"                 /* PS_INPUTMAPPING */
 "    uint m = (b >> 5) & 7u;\n"
 "    float p = max(x, 0.0);\n"
@@ -1271,6 +1272,16 @@ static const char GB_HLSL[] =
 "                float shade = saturate(legacy_luma/max(source_luma,0.025));\n"
 "                float diffuse = lerp(0.68,1.0,shade);\n"
 "                c.rgb = lerp(c.rgb,albedo*diffuse,0.90);\n"
+"                if (material_view.w > 3.5 && i.skinNormal.w > 0.99) {\n"
+"                    // Broad key and sky fill on the interpolated animated normal.\n"
+"                    // Coordinate basis and exposure remain experimental.\n"
+"                    float3 n = normalize(i.skinNormal.xyz);\n"
+"                    float3 key = normalize(float3(-0.35,0.82,0.44));\n"
+"                    float wrap = saturate((dot(n,key)+0.25)/1.25);\n"
+"                    float sky = saturate(n.y*0.5+0.5);\n"
+"                    float3 energy = albedo*albedo*(0.48+0.62*wrap+0.12*sky);\n"
+"                    c.rgb = sqrt(saturate(energy));\n"
+"                }\n"
 "            }\n"
 "        } else if (material_view.w > 1.5) c.rgb=gb_surface_hq(i,c.rgb,material_kind);\n"
 "        else c.rgb=gb_surface(i,c.rgb,material_kind);\n"
@@ -2564,7 +2575,7 @@ static unsigned gb_material_kind(uint64_t fp)
 {
     if (gb_material_mode<0) {
         const char *e=getenv("GB_MATERIALS");
-        gb_material_mode=e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+        gb_material_mode=e && !strcmp(e,"4") ? 4 : e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
         if (gb_material_mode) gb_log("[MATERIALS] experimental surface response enabled, mode=%d\n",gb_material_mode);
     }
     if (!gb_material_mode) return 0;
