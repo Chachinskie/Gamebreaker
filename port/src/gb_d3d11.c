@@ -3491,7 +3491,7 @@ static void gb_skin_normal_trace(const Nv2aProgramBatch *pb, uint32_t flags, uin
 }
 
 /* Count eligible GPU skin draws, not pixels or successful normal values. */
-static void gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
+static int gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
 {
     static const uint32_t code[20][3]={
     {0x01a00600u,0x38001000u,0x20000000u},
@@ -3517,19 +3517,20 @@ static void gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
     };
     static unsigned matched, fallback;
     unsigned i;
-    if (gb_material_mode!=5 || ((flags>>8)&7u)!=1u) return;
+    if (gb_material_mode!=5 || ((flags>>8)&7u)!=1u) return 0;
     if(pb->start_slot==0 && (pb->arrays&0x18u)==0x18u) {
         for(i=0;i<20;i++) if(memcmp(&pb->program[i][1],code[i],sizeof code[i])) break;
         if(i==20) {
             ++matched;
             if(matched==1 || matched%1000u==0)
                 gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
-            return;
+            return 1;
         }
     }
     ++fallback;
     if(fallback==1 || fallback%1000u==0)
         gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
+    return 0;
 }
 
 static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
@@ -3592,8 +3593,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     G.fr_verts3d += g.tris * 3u;
     clipped = window_clip(s, rs, t, 1.0f, &clip_rect);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
-    gb_modern_normal_status(pb,flags);
-    gb_vsh_gpu_draw(&g);
+    gb_vsh_gpu_draw(&g,gb_modern_normal_status(pb,flags));
     if (rs->depth_test_enable && rs->depth_write)
         gb_dlss_trace_depth(t, d, s);
 
