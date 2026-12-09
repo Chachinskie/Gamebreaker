@@ -1260,7 +1260,19 @@ static const char GB_HLSL[] =
 "    }\n"
 "    uint material_kind=(flags >> 8u)&7u;\n"
 "    if (material_kind != 0u) {\n"
-"        if (material_view.w > 1.5) c.rgb=gb_surface_hq(i,c.rgb,material_kind);\n"
+"        if (material_view.w > 2.5) {\n"
+"            // Skin-only pilot: retain alpha/coverage and suppress legacy additive highlights.\n"
+"            // Stage zero is the curated skin texture, not a measured linear albedo.\n"
+"            if (material_kind == 1u && (flags & 16u) != 0u) {\n"
+"                float3 albedo = saturate(x0.rgb);\n"
+"                float3 weights = float3(0.2126,0.7152,0.0722);\n"
+"                float source_luma = dot(albedo,weights);\n"
+"                float legacy_luma = dot(saturate(c.rgb),weights);\n"
+"                float shade = saturate(legacy_luma/max(source_luma,0.025));\n"
+"                float diffuse = lerp(0.68,1.0,shade);\n"
+"                c.rgb = lerp(c.rgb,albedo*diffuse,0.90);\n"
+"            }\n"
+"        } else if (material_view.w > 1.5) c.rgb=gb_surface_hq(i,c.rgb,material_kind);\n"
 "        else c.rgb=gb_surface(i,c.rgb,material_kind);\n"
 "    }\n"
 "    return c;\n"
@@ -2552,7 +2564,7 @@ static unsigned gb_material_kind(uint64_t fp)
 {
     if (gb_material_mode<0) {
         const char *e=getenv("GB_MATERIALS");
-        gb_material_mode=e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+        gb_material_mode=e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
         if (gb_material_mode) gb_log("[MATERIALS] experimental surface response enabled, mode=%d\n",gb_material_mode);
     }
     if (!gb_material_mode) return 0;
