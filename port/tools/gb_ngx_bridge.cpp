@@ -6,6 +6,7 @@
 #include <d3dcompiler.h>
 #include <cstdio>
 #include <new>
+#include "gb_ngx_motion.h"
 #include <wrl/client.h>
 #include "nvsdk_ngx.h"
 #include "nvsdk_ngx_params.h"
@@ -142,12 +143,18 @@ struct PresentState {
     NVSDK_NGX_Parameter *params=nullptr;
     NVSDK_NGX_Handle *handle=nullptr;
     bool initialized=false;
+    ComPtr<ID3D11Texture2D> low[2], tiles, bias;
+    ComPtr<ID3D11UnorderedAccessView> low_uav[2], tiles_uav, bias_uav;
+    ComPtr<ID3D11ShaderResourceView> low_srv[2], tiles_srv, color_srv;
+    ComPtr<ID3D11ComputeShader> down, match, expand;
+    unsigned last_frame=0, current=0;
+    bool have_history=false;
 };
 static PresentState *presentation=nullptr;
-extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_reset(
+extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v2(
     ID3D11Device *dev, ID3D11DeviceContext *ctx,
     ID3D11ShaderResourceView *color_source, ID3D11ShaderResourceView *depth_source,
-    const wchar_t *data_path, char *message, unsigned capacity)
+    const wchar_t *data_path, unsigned frame, int temporal, char *message, unsigned capacity)
 {
     constexpr UINT w=2560,h=1440,ow=3840,oh=2160;
     const auto fail = [&](const char *stage, unsigned code) -> ID3D11ShaderResourceView * {
@@ -184,6 +191,39 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_reset(
         if (FAILED(hr)) return fail("conversion compile failed",(unsigned)hr);
         hr=dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,p.cs.GetAddressOf());
         if (FAILED(hr)) return fail("conversion shader failed",(unsigned)hr);
+        if (temporal) {
+            auto tex = [&](UINT tw,UINT th,DXGI_FORMAT fmt,ComPtr<ID3D11Texture2D>& t,
+                           ComPtr<ID3D11UnorderedAccessView>& u,ComPtr<ID3D11ShaderResourceView>* v) -> HRESULT {
+                HRESULT r=make(tw,th,fmt,t.GetAddressOf());
+                if (SUCCEEDED(r)) r=dev->CreateUnorderedAccessView(t.Get(),nullptr,u.GetAddressOf());
+                if (SUCCEEDED(r) && v) r=dev->CreateShaderResourceView(t.Get(),nullptr,v->GetAddressOf());
+                return r;
+            };
+            for (int i=0;i<2;i++)
+                if (FAILED(hr=tex(640,360,DXGI_FORMAT_R32G32_FLOAT,p.low[i],p.low_uav[i],&p.low_srv[i])))
+                    return fail("motion history allocation failed",(unsigned)hr);
+            if (FAILED(hr=tex(160,90,DXGI_FORMAT_R32G32B32A32_FLOAT,p.tiles,p.tiles_uav,&p.tiles_srv)) ||
+                FAILED(hr=tex(w,h,DXGI_FORMAT_R8_UNORM,p.bias,p.bias_uav,nullptr)) ||
+                FAILED(hr=dev->CreateShaderResourceView(p.color.Get(),nullptr,p.color_srv.GetAddressOf())))
+                return fail("motion texture allocation failed",(unsigned)hr);
+            auto compile = [&](const char *source,size_t size,ComPtr<ID3D11ComputeShader>& cs) -> HRESULT {
+                ComPtr<ID3DBlob> blob,diagnostics;
+                HRESULT r=D3DCompile(source,size,nullptr,nullptr,nullptr,"main","cs_5_0",
+                    D3DCOMPILE_OPTIMIZATION_LEVEL3,0,blob.GetAddressOf(),diagnostics.GetAddressOf());
+                if (FAILED(r)) {
+                    if (diagnostics) std::snprintf(message,capacity,"motion shader: %.200s",
+                        static_cast<const char *>(diagnostics->GetBufferPointer()));
+                    return r;
+                }
+                return dev->CreateComputeShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,cs.GetAddressOf());
+            };
+            if (FAILED(hr=compile(motion_downsample,sizeof motion_downsample-1,p.down)) ||
+                FAILED(hr=compile(motion_match,sizeof motion_match-1,p.match)) ||
+                FAILED(hr=compile(motion_expand,sizeof motion_expand-1,p.expand))) {
+                if (!message[0]) return fail("motion shader failed",(unsigned)hr);
+                return nullptr;
+            }
+        }
         auto result=NVSDK_NGX_D3D11_Init_with_ProjectID(
             "d6eb52a4-76be-44d5-88a2-ccfd28416f28",NVSDK_NGX_ENGINE_TYPE_CUSTOM,
             "Gamebreaker-Remaster-0.1",data_path,dev);
@@ -212,15 +252,48 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_reset(
     ctx->CSSetShaderResources(0,2,no_inputs);
     ctx->CSSetUnorderedAccessViews(0,2,no_outputs,nullptr);
     ctx->CSSetShader(nullptr,nullptr,0);
+    bool reset=!temporal || !p.have_history || frame!=p.last_frame+1u;
+    if (temporal) {
+        auto dispatch = [&](ID3D11ComputeShader *cs,UINT ns,ID3D11ShaderResourceView **srvs,
+                            UINT nu,ID3D11UnorderedAccessView **uavs,UINT gx,UINT gy) {
+            ID3D11ShaderResourceView *empty_s[3]={};
+            ID3D11UnorderedAccessView *empty_u[2]={};
+            ctx->CSSetShader(cs,nullptr,0);
+            ctx->CSSetShaderResources(0,ns,srvs);
+            ctx->CSSetUnorderedAccessViews(0,nu,uavs,nullptr);
+            ctx->Dispatch(gx,gy,1);
+            ctx->CSSetShaderResources(0,ns,empty_s);
+            ctx->CSSetUnorderedAccessViews(0,nu,empty_u,nullptr);
+            ctx->CSSetShader(nullptr,nullptr,0);
+        };
+        ID3D11ShaderResourceView *down_inputs[]={color_source,depth_source};
+        ID3D11UnorderedAccessView *down_outputs[]={p.low_uav[p.current].Get()};
+        dispatch(p.down.Get(),2,down_inputs,1,down_outputs,80,45);
+        if (!reset) {
+            ID3D11ShaderResourceView *match_inputs[]={p.low_srv[p.current].Get(),p.low_srv[1-p.current].Get()};
+            ID3D11UnorderedAccessView *match_outputs[]={p.tiles_uav.Get()};
+            dispatch(p.match.Get(),2,match_inputs,1,match_outputs,20,12);
+            ID3D11ShaderResourceView *expand_inputs[]={p.tiles_srv.Get(),p.color_srv.Get(),p.low_srv[1-p.current].Get()};
+            ID3D11UnorderedAccessView *expand_outputs[]={p.motion_uav.Get(),p.bias_uav.Get()};
+            dispatch(p.expand.Get(),3,expand_inputs,2,expand_outputs,160,90);
+        } else {
+            const float zero[4]={}, one[4]={1,1,1,1};
+            ctx->ClearUnorderedAccessViewFloat(p.motion_uav.Get(),zero);
+            ctx->ClearUnorderedAccessViewFloat(p.bias_uav.Get(),one);
+        }
+    }
     NVSDK_NGX_D3D11_DLSS_Eval_Params eval={};
     eval.Feature.pInColor=p.color.Get(); eval.Feature.pInOutput=p.output.Get();
     eval.pInDepth=p.depth.Get(); eval.pInMotionVectors=p.motion.Get();
     eval.InRenderSubrectDimensions.Width=w; eval.InRenderSubrectDimensions.Height=h;
-    eval.InReset=1; eval.InMVScaleX=eval.InMVScaleY=1.0f;
+    eval.InReset=reset ? 1 : 0;
+    if (temporal) eval.pInBiasCurrentColorMask=p.bias.Get();
+    eval.InMVScaleX=eval.InMVScaleY=1.0f;
     eval.InPreExposure=eval.InExposureScale=1.0f;
     eval.InFrameTimeDeltaInMsec=1000.0f/120.0f;
     auto result=NGX_D3D11_EVALUATE_DLSS_EXT(ctx,p.handle,p.params,&eval);
     if (NVSDK_NGX_FAILED(result)) return fail("frame evaluation failed",(unsigned)result);
-    std::snprintf(message,capacity,"evaluation success 0x%08X",(unsigned)result);
+    if (temporal) { p.have_history=true; p.last_frame=frame; p.current=1-p.current; }
+    std::snprintf(message,capacity,"evaluation success 0x%08X; history=%s",(unsigned)result,reset?"reset":"retained");
     return p.output_srv.Get(); // borrowed; retained by persistent bridge
 }
