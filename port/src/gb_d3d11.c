@@ -1160,6 +1160,46 @@ static const char GB_HLSL[] =
 "    if(kind==2u)energy+=energy*(0.12*pow(1.0-nv,3.0)*nl);\n"
 "    return sqrt(saturate(energy));\n"
 "}\n"
+"// Modern materials: use linear-light arithmetic. Legacy maps are approximate\n"
+"// albedo, not measured PBR maps. Retain baked illumination for unknown normals.\n"
+"float3 gb_srgb_decode(float3 x) {\n"
+"    x=saturate(x);\n"
+"    return lerp(x/12.92,pow((x+0.055)/1.055,2.4),step(0.04045,x));\n"
+"}\n"
+"float3 gb_srgb_encode(float3 x) {\n"
+"    x=saturate(x);\n"
+"    return lerp(x*12.92,1.055*pow(max(x,0.0),1.0/2.4)-0.055,step(0.0031308,x));\n"
+"}\n"
+"float3 gb_modern_surface(VO i,float3 legacy,float3 tex,uint kind) {\n"
+"    float3 a=gb_srgb_decode(tex);\n"
+"    float3 old=gb_srgb_decode(legacy);\n"
+"    float3 lum=float3(0.2126,0.7152,0.0722);\n"
+"    float ratio=dot(old,lum)/max(dot(a,lum),0.008);\n"
+"    // Material-specific limits suppress the console's excessive shine without\n"
+"    // destroying baked shadows, colored clothing, or court markings.\n"
+"    float low=kind==1u?0.46:kind==2u?0.42:0.50;\n"
+"    float high=kind==1u?1.12:kind==2u?1.22:kind==3u?1.18:kind==4u?1.35:1.12;\n"
+"    float shade=clamp(ratio,low,high);\n"
+"    float3 energy=lerp(old,a*shade,kind==1u?0.85:kind==2u?0.70:0.45);\n"
+"    if (i.skinNormal.w>0.99 && kind==1u) {\n"
+"        float3 n=i.skinNormal.xyz;\n"
+"        n*=rsqrt(max(dot(n,n),1e-8));\n"
+"        float3 key=normalize(float3(-0.35,0.82,0.44));\n"
+"        float ndl=dot(n,key);\n"
+"        float wrap=saturate((ndl+0.34)/1.34);\n"
+"        float sky=saturate(n.y*0.5+0.5);\n"
+"        float fill=saturate(dot(n,normalize(float3(0.65,0.35,-0.55))));\n"
+"        float3 incident=float3(0.50,0.53,0.59)\n"
+"            +float3(0.58,0.54,0.49)*wrap\n"
+"            +float3(0.10,0.12,0.15)*sky\n"
+"            +float3(0.09,0.07,0.05)*fill;\n"
+"        // Bounded warm diffuse wrap, no invented glossy highlight.\n"
+"        energy=lerp(energy,a*incident,0.80);\n"
+"    }\n"
+"    // High-frequency detail stays in the supplied texture; do not manufacture\n"
+"    // repeating pores/weave or alter alpha, depth, fog, UI, or blend state.\n"
+"    return gb_srgb_encode(energy);\n"
+"}\n"
 "#ifdef GB_A2C\n"
 "float4 ps(VO i, out uint cov : SV_Coverage) : SV_Target {\n"
 "    cov = 0xFFFFFFFFu;\n"
@@ -1261,7 +1301,9 @@ static const char GB_HLSL[] =
 "    }\n"
 "    uint material_kind=(flags >> 8u)&7u;\n"
 "    if (material_kind != 0u) {\n"
-"        if (material_view.w > 2.5) {\n"
+"        if (material_view.w > 4.5) {\n"
+"            if ((flags & 16u) != 0u) c.rgb=gb_modern_surface(i,c.rgb,x0.rgb,material_kind);\n"
+"        } else if (material_view.w > 2.5) {\n"
 "            // Skin-only pilot: retain alpha/coverage and suppress legacy additive highlights.\n"
 "            // Stage zero is the curated skin texture, not a measured linear albedo.\n"
 "            if (material_kind == 1u && (flags & 16u) != 0u) {\n"
@@ -1330,6 +1372,25 @@ static const char GB_HLSL[] =
 "    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(9,9),hi),gb_contact_depth(p-int2(9,9),hi));\n"
 "    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(9,-9),hi),gb_contact_depth(p-int2(9,-9),hi));\n"
 "    return float4(1.0-0.18*saturate(oc*0.5),0,0,1);\n"
+"}\n"
+"float4 ps_contact_modern(PO i) : SV_Target {\n"
+"    uint w,h; t0.GetDimensions(w,h);\n"
+"    int2 hi=int2(w,h)-1;\n"
+"    int2 p=clamp(int2(i.uv*float2(w,h)),int2(0,0),hi);\n"
+"    float z=gb_contact_depth(p,hi);\n"
+"    if(z>=0.999999 || z<=0.0) return float4(1,0,0,1);\n"
+"    int r=max(2,int(round(float(h)/540.0)));\n"
+"    float nearOc=0.0,farOc=0.0;\n"
+"    nearOc+=gb_contact_pair(z,gb_contact_depth(p+int2(r,0),hi),gb_contact_depth(p-int2(r,0),hi));\n"
+"    nearOc+=gb_contact_pair(z,gb_contact_depth(p+int2(0,r),hi),gb_contact_depth(p-int2(0,r),hi));\n"
+"    nearOc+=gb_contact_pair(z,gb_contact_depth(p+int2(r,r),hi),gb_contact_depth(p-int2(r,r),hi));\n"
+"    nearOc+=gb_contact_pair(z,gb_contact_depth(p+int2(r,-r),hi),gb_contact_depth(p-int2(r,-r),hi));\n"
+"    int k=r*3;\n"
+"    farOc+=gb_contact_pair(z,gb_contact_depth(p+int2(k,0),hi),gb_contact_depth(p-int2(k,0),hi));\n"
+"    farOc+=gb_contact_pair(z,gb_contact_depth(p+int2(0,k),hi),gb_contact_depth(p-int2(0,k),hi));\n"
+"    farOc+=gb_contact_pair(z,gb_contact_depth(p+int2(k,k),hi),gb_contact_depth(p-int2(k,k),hi));\n"
+"    farOc+=gb_contact_pair(z,gb_contact_depth(p+int2(k,-k),hi),gb_contact_depth(p-int2(k,-k),hi));\n"
+"    return float4(1.0-0.17*saturate(nearOc*0.5)-0.10*saturate(farOc*0.5),0,0,1);\n"
 "}\n"
 "float4 ps_realism(PO i) : SV_Target {\n"
 "    float3 c=ps_present(i).rgb;\n"
@@ -2570,15 +2631,51 @@ static void texture_mods(GbTexture *c, const Nv2aTexture *t, const uint8_t *raw,
  * the view is a mod's picture (its levels are all the picture's). */
 /* Only known, reviewed texture fingerprints are eligible. Never classify
  * from RGB skin tone or apply to an unrecognized texture. */
+/* Optional startup-only material registry, one hexadecimal fingerprint and
+ * class (0 disables, 1 skin, 2 cloth, 3 ball, 4 equipment, 5 environment)
+ * per line. User entries override the built-in pilot without recompilation. */
+static struct { uint64_t fp; unsigned kind; } gb_material_overrides[4096];
+static unsigned gb_material_override_count;
+static void gb_material_load(void)
+{
+    const char *path=getenv("GB_MATERIAL_MAP");
+    FILE *f;
+    char line[256];
+    unsigned row=0, invalid=0;
+    if (!path || !*path) return;
+    f=fopen(path,"r");
+    if (!f) { gb_log("[MODERN] material map unavailable: %s\n",path); return; }
+    while (fgets(line,sizeof line,f)) {
+        unsigned long long fp;
+        unsigned kind;
+        char extra;
+        char *p=line;
+        ++row;
+        while (*p==' ' || *p=='\t') ++p;
+        if (*p=='#' || *p=='\r' || *p=='\n' || !*p) continue;
+        if (sscanf(p,"%llx %u %c",&fp,&kind,&extra)!=2 || kind>5u ||
+            gb_material_override_count>=4096u) { ++invalid; continue; }
+        gb_material_overrides[gb_material_override_count].fp=(uint64_t)fp;
+        gb_material_overrides[gb_material_override_count++].kind=kind;
+    }
+    fclose(f);
+    gb_log("[MODERN] material registry: %u entries, %u invalid lines (%u total)\n",
+           gb_material_override_count,invalid,row);
+}
 static int gb_material_mode=-1;
 static unsigned gb_material_kind(uint64_t fp)
 {
     if (gb_material_mode<0) {
         const char *e=getenv("GB_MATERIALS");
-        gb_material_mode=e && !strcmp(e,"4") ? 4 : e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+        gb_material_mode=e && !strcmp(e,"5") ? 5 : e && !strcmp(e,"4") ? 4 : e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
         if (gb_material_mode) gb_log("[MATERIALS] experimental surface response enabled, mode=%d\n",gb_material_mode);
+        if (gb_material_mode==5) gb_material_load();
     }
     if (!gb_material_mode) return 0;
+    if (gb_material_mode==5) {
+        unsigned i=gb_material_override_count;
+        while(i--) if(gb_material_overrides[i].fp==fp) return gb_material_overrides[i].kind;
+    }
     switch(fp) {
     case 0x00ccb25c949e769cull:
     case 0x5cd037153772243bull:
@@ -3393,6 +3490,48 @@ static void gb_skin_normal_trace(const Nv2aProgramBatch *pb, uint32_t flags, uin
     gb_log("[NORMALTRACE] end capture=%u\n", count);
 }
 
+/* Count eligible GPU skin draws, not pixels or successful normal values. */
+static void gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
+{
+    static const uint32_t code[20][3]={
+    {0x01a00600u,0x38001000u,0x20000000u},
+    {0x02378255u,0xcc00106cu,0x6400f84cu},
+    {0x00ec001bu,0x08361800u,0x28000002u},
+    {0x00ec201bu,0x08363800u,0x22000002u},
+    {0x00ec401bu,0x08365800u,0x21000002u},
+    {0x00ac081au,0x48341800u,0x28b00002u},
+    {0x00ac281au,0x48343800u,0x24b00002u},
+    {0x00ac481au,0x48345800u,0x22b00002u},
+    {0x00f6802du,0x04369800u,0x20a08800u},
+    {0x02a0041au,0xb435686cu,0xa1b0f81cu},
+    {0x00f6a02du,0x0436b800u,0x20a04800u},
+    {0x08f6c02du,0x0436dbfeu,0xd0a12800u},
+    {0x00f6e02du,0x0436f800u,0x20a01800u},
+    {0x0040001au,0xb5fe2800u,0x2eb00000u},
+    {0x06b7001au,0xb4351bffu,0x18080000u},
+    {0x00b7201au,0xb4353800u,0x24000000u},
+    {0x0047401au,0xc4355800u,0x20b0e800u},
+    {0x0097a000u,0x0555baabu,0x70a08850u},
+    {0x0097a155u,0x0555baabu,0x70a04850u},
+    {0x0087601au,0xc400286au,0xf0b0e801u}
+    };
+    static unsigned matched, fallback;
+    unsigned i;
+    if (gb_material_mode!=5 || ((flags>>8)&7u)!=1u) return;
+    if(pb->start_slot==0 && (pb->arrays&0x18u)==0x18u) {
+        for(i=0;i<20;i++) if(memcmp(&pb->program[i][1],code[i],sizeof code[i])) break;
+        if(i==20) {
+            ++matched;
+            if(matched==1 || matched%1000u==0)
+                gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
+            return;
+        }
+    }
+    ++fallback;
+    if(fallback==1 || fallback%1000u==0)
+        gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
+}
+
 static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 {
     const Nv2aRenderState *rs = pb->state;
@@ -3453,6 +3592,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     G.fr_verts3d += g.tris * 3u;
     clipped = window_clip(s, rs, t, 1.0f, &clip_rect);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
+    gb_modern_normal_status(pb,flags);
     gb_vsh_gpu_draw(&g);
     if (rs->depth_test_enable && rs->depth_write)
         gb_dlss_trace_depth(t, d, s);
@@ -3704,7 +3844,7 @@ static void read_display(void)
 /* Experimental contact occlusion: half-resolution depth pass, composited
  * over the already lit scene. No projection or material data is available
  * here, so this is deliberately not full world-space SSAO/PBR. */
-static ID3D11PixelShader *gb_contact_ps, *gb_realism_ps, *gb_contact_debug_ps;
+static ID3D11PixelShader *gb_contact_ps, *gb_realism_ps, *gb_contact_debug_ps, *gb_contact_modern_ps;
 static ID3D11Texture2D *gb_contact_tex;
 static ID3D11RenderTargetView *gb_contact_rtv;
 static ID3D11ShaderResourceView *gb_contact_srv;
@@ -3722,7 +3862,7 @@ static int gb_realism_prepare(ID3D11ShaderResourceView *upscaled)
     ID3D11ShaderResourceView *none[4] = {NULL,NULL,NULL,NULL};
     if (gb_realism_mode < 0) {
         const char *e=getenv("GB_REALISM");
-        gb_realism_mode = e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+        gb_realism_mode = e && !strcmp(e,"3") ? 3 : e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
     }
     if (!gb_realism_mode || gb_realism_failed || !upscaled ||
         !G.has3d_cur || !G.present || G.present->last_frame != G.frame ||
@@ -3735,9 +3875,9 @@ static int gb_realism_prepare(ID3D11ShaderResourceView *upscaled)
     if (!depth) return 0;
     w=(depth->w+1)/2; h=(depth->h+1)/2;
     if (!gb_contact_ps) {
-        const char *entries[]={"ps_contact","ps_realism","ps_contact_debug"};
-        ID3D11PixelShader **out[]={&gb_contact_ps,&gb_realism_ps,&gb_contact_debug_ps};
-        for(i=0;i<3;i++) {
+        const char *entries[]={"ps_contact","ps_realism","ps_contact_debug","ps_contact_modern"};
+        ID3D11PixelShader **out[]={&gb_contact_ps,&gb_realism_ps,&gb_contact_debug_ps,&gb_contact_modern_ps};
+        for(i=0;i<(gb_realism_mode==3?4:3);i++) {
             ID3DBlob *b=compile(entries[i],"ps_5_0");
             if (!b) goto fail;
             hr=ID3D11Device_CreatePixelShader(G.dev,ID3D10Blob_GetBufferPointer(b),
@@ -3768,7 +3908,7 @@ static int gb_realism_prepare(ID3D11ShaderResourceView *upscaled)
     ID3D11DeviceContext_IASetInputLayout(G.ctx,NULL);
     ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(G.ctx,G.vs_present,NULL,0);
-    ID3D11DeviceContext_PSSetShader(G.ctx,gb_contact_ps,NULL,0);
+    ID3D11DeviceContext_PSSetShader(G.ctx,gb_realism_mode==3?gb_contact_modern_ps:gb_contact_ps,NULL,0);
     ID3D11DeviceContext_PSSetShaderResources(G.ctx,0,1,&depth->srv);
     ID3D11DeviceContext_RSSetState(G.ctx,G.raster);
     ID3D11DeviceContext_OMSetBlendState(G.ctx,NULL,NULL,0xFFFFFFFFu);
