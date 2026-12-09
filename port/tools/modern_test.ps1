@@ -27,9 +27,9 @@ $settings = @{
     GB_DLSS_LIVE_PROBE="0"; GB_DLSS_DISPLAY="1"; GB_DLSS_TEMPORAL="0";
     GB_DLAA="1"; GB_TEXTURE_DUMP="0"; GB_MODS="1";
     GB_MODS_DIR=(Join-Path $root "remaster_mods");
-    GB_NORMAL_TRACE="0"; GB_MATERIALS="5"; GB_REALISM="3"
+    GB_NORMAL_TRACE="0"; GB_MATERIALS="5"; GB_REALISM="3"; GB_GEOMETRY="1"
 }
-if ($Profile -eq "Baseline") { $settings.GB_MATERIALS="4"; $settings.GB_REALISM="1" }
+if ($Profile -eq "Baseline") { $settings.GB_MATERIALS="4"; $settings.GB_REALISM="1"; $settings.GB_GEOMETRY="0" }
 foreach ($key in ($settings.Keys | Sort-Object)) {
     [Environment]::SetEnvironmentVariable($key,[string]$settings[$key],"Process")
     "$key=$($settings[$key])" | Add-Content $report
@@ -50,7 +50,7 @@ try {
 }
 if ((Test-Path $log) -and ((Get-Item $log).LastWriteTime -ge $started.AddSeconds(-2))) {
     "--- Relevant runtime log ---" | Add-Content $report
-    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
+    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|GEOMETRY|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
     "--- Last 40 log lines ---" | Add-Content $report
     Get-Content $log -Tail 40 | Add-Content $report
 } else { "No fresh runtime log found." | Add-Content $report }
