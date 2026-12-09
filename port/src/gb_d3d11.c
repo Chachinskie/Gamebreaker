@@ -163,6 +163,7 @@ typedef struct {
     uint32_t va, w, h;                  /* real (scaled) size */
     ID3D11Texture2D *tex;
     ID3D11DepthStencilView *dsv;
+    ID3D11ShaderResourceView *srv;      /* optional shader-readable depth for upscaling */
     uint32_t last_frame;
 } GbDepth;
 
@@ -1659,6 +1660,7 @@ static void release_targets(void)
             target_release(&G.targets[i]);
     for (i = 0; i < GB_MAX_DEPTHS; i++)
         if (G.depths[i].tex) {
+            if (G.depths[i].srv) ID3D11ShaderResourceView_Release(G.depths[i].srv);
             ID3D11DepthStencilView_Release(G.depths[i].dsv);
             ID3D11Texture2D_Release(G.depths[i].tex);
             memset(&G.depths[i], 0, sizeof G.depths[i]);
@@ -1687,6 +1689,7 @@ static GbDepth *depth_for(uint32_t zeta_va, uint32_t w, uint32_t h)
     if (!slot) {
         ID3D11DeviceContext_OMSetRenderTargets(G.ctx, 0, NULL, NULL);
         G.bound_target = NULL; G.bound_depth = NULL;
+        if (oldest->srv) ID3D11ShaderResourceView_Release(oldest->srv);
         ID3D11DepthStencilView_Release(oldest->dsv);
         ID3D11Texture2D_Release(oldest->tex);
         memset(oldest, 0, sizeof *oldest);
@@ -1697,12 +1700,49 @@ static GbDepth *depth_for(uint32_t zeta_va, uint32_t w, uint32_t h)
     td.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     td.SampleDesc.Count = G.msaa;           /* as the colour targets: 1 unless GB_D3D11_MSAA */
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    if (FAILED(ID3D11Device_CreateTexture2D(G.dev, &td, NULL, &slot->tex)))
-        return NULL;
-    if (FAILED(ID3D11Device_CreateDepthStencilView(G.dev, (ID3D11Resource *)slot->tex, NULL, &slot->dsv))) {
-        ID3D11Texture2D_Release(slot->tex);
-        memset(slot, 0, sizeof *slot);
-        return NULL;
+    /* First DLSS prerequisite, opt-in only. Preserve the game's D24S8
+     * depth/stencil behavior while allowing a future compute/pixel shader to
+     * read depth. MSAA and any unsupported allocation use the original path. */
+    {
+        const char *prep = getenv("GB_DLSS_PREP");
+        if (G.msaa == 1 && prep && !strcmp(prep, "1")) {
+            D3D11_TEXTURE2D_DESC read_td = td;
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+            HRESULT hr;
+            read_td.Format = DXGI_FORMAT_R24G8_TYPELESS;
+            read_td.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+            memset(&dd, 0, sizeof dd);
+            dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            memset(&sd, 0, sizeof sd);
+            sd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            hr = ID3D11Device_CreateTexture2D(G.dev, &read_td, NULL, &slot->tex);
+            if (SUCCEEDED(hr))
+                hr = ID3D11Device_CreateDepthStencilView(G.dev, (ID3D11Resource *)slot->tex, &dd, &slot->dsv);
+            if (SUCCEEDED(hr))
+                hr = ID3D11Device_CreateShaderResourceView(G.dev, (ID3D11Resource *)slot->tex, &sd, &slot->srv);
+            if (SUCCEEDED(hr)) {
+                gb_log("[DLSS-PREP] shader-readable depth created: %ux%u\n", w, h);
+            } else {
+                gb_log("[DLSS-PREP] depth creation failed (0x%08X); using original path\n", (unsigned)hr);
+                if (slot->srv) ID3D11ShaderResourceView_Release(slot->srv);
+                if (slot->dsv) ID3D11DepthStencilView_Release(slot->dsv);
+                if (slot->tex) ID3D11Texture2D_Release(slot->tex);
+                memset(slot, 0, sizeof *slot);
+            }
+        }
+    }
+    if (!slot->tex) {
+        if (FAILED(ID3D11Device_CreateTexture2D(G.dev, &td, NULL, &slot->tex)))
+            return NULL;
+        if (FAILED(ID3D11Device_CreateDepthStencilView(G.dev, (ID3D11Resource *)slot->tex, NULL, &slot->dsv))) {
+            ID3D11Texture2D_Release(slot->tex);
+            memset(slot, 0, sizeof *slot);
+            return NULL;
+        }
     }
     ID3D11DeviceContext_ClearDepthStencilView(G.ctx, slot->dsv,
                                               D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
