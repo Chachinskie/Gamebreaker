@@ -157,6 +157,7 @@ typedef struct {
     ID3D11Texture2D *ms;                /* GB_D3D11_MSAA: the multisampled target, else NULL */
     int dirty;                          /* ms drawn into since it was last resolved into tex */
     uint32_t last_frame;
+    uint32_t prep_depth_stamp, prep_sample_stamp; /* opt-in trace deduplication */
 } GbTarget;
 
 typedef struct {
@@ -1750,6 +1751,27 @@ static GbDepth *depth_for(uint32_t zeta_va, uint32_t w, uint32_t h)
     return slot;
 }
 
+/* Log actual colour/depth pairs and subsequent sampling of scene targets.
+ * Trace only every 240th frame, once per target, to avoid per-draw log spam. */
+static int gb_dlss_trace(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("GB_DLSS_TRACE");
+        enabled = e && !strcmp(e, "1");
+    }
+    return enabled && G.frame % 240u == 0;
+}
+
+static void gb_dlss_trace_depth(GbTarget *t, const GbDepth *d, const Nv2aSurface *s)
+{
+    if (!d || !gb_dlss_trace() || t->prep_depth_stamp == G.frame + 1u)
+        return;
+    t->prep_depth_stamp = G.frame + 1u;
+    gb_log("[DLSS-TRACE] frame %u scene color=%08X depth=%08X surface=%ux%u storage=%ux%u depthSRV=%d\n",
+           G.frame, t->va, d->va, s->width, s->height, t->rw, t->rh, d->srv != NULL);
+}
+
 static void bind_target(GbTarget *t, GbDepth *d)
 {
     D3D11_VIEWPORT vp;
@@ -2375,6 +2397,11 @@ static ID3D11ShaderResourceView *texture_view(const Nv2aTexture *t, const GbTarg
             && rt->h >= t->height && G.frame - rt->last_frame <= 2) {
             if (rt == drawing_into)
                 return NULL;
+            if (gb_dlss_trace() && rt->prep_sample_stamp != G.frame + 1u && drawing_into) {
+                rt->prep_sample_stamp = G.frame + 1u;
+                gb_log("[DLSS-TRACE] frame %u sample color=%08X into=%08X texture=%ux%u storage=%ux%u\n",
+                       G.frame, rt->va, drawing_into->va, t->width, t->height, rt->rw, rt->rh);
+            }
             target_resolve(rt);             /* GB_D3D11_MSAA: bring the companion up to date */
             return rt->srv;
         }
@@ -3008,6 +3035,8 @@ static void gb_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(G.ctx, G.vs, NULL, 0);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
     ID3D11DeviceContext_Draw(G.ctx, n, 0);
+    if (rs->depth_test_enable && rs->depth_write)
+        gb_dlss_trace_depth(t, d, s);
 
     t->dirty = 1;
     G.present = t;
@@ -3074,6 +3103,8 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     clipped = window_clip(s, rs, t, 1.0f, &clip_rect);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
     gb_vsh_gpu_draw(&g);
+    if (rs->depth_test_enable && rs->depth_write)
+        gb_dlss_trace_depth(t, d, s);
 
     t->dirty = 1;
     G.present = t;
@@ -3324,6 +3355,9 @@ static void show_picture(void)
     static const float black[4] = { 0, 0, 0, 1 };
     ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
     D3D11_VIEWPORT vp;
+    if (G.present && gb_dlss_trace())
+        gb_log("[DLSS-TRACE] frame %u present color=%08X storage=%ux%u output=%.0fx%.0f 3D=%d\n",
+               G.frame, G.present->va, G.present->rw, G.present->rh, G.view_w, G.view_h, G.has3d_cur);
     target_resolve(G.present);          /* GB_D3D11_MSAA: the samples into the picture shown */
     ID3D11DeviceContext_OMSetRenderTargets(G.ctx, 1, &G.back_rtv, NULL);
     /* Black first: the bars, and a flip-model buffer starts undefined. */
