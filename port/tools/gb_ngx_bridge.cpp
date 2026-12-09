@@ -151,7 +151,7 @@ struct PresentState {
     bool have_history=false;
 };
 static PresentState *presentation=nullptr;
-extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
+extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v4(
     ID3D11Device *dev, ID3D11DeviceContext *ctx,
     ID3D11ShaderResourceView *color_source, ID3D11ShaderResourceView *depth_source,
     const wchar_t *data_path, unsigned frame, int temporal, int dlaa, char *message, unsigned capacity)
@@ -159,10 +159,12 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
     constexpr UINT ow=3840,oh=2160;
     const UINT w=dlaa?ow:2560,h=dlaa?oh:1440;
     const UINT lw=w/4,lh=h/4,tw=(w+15)/16,th=(h+15)/16;
+    const bool warmup=!color_source && !depth_source;
     const auto fail = [&](const char *stage, unsigned code) -> ID3D11ShaderResourceView * {
         std::snprintf(message,capacity,"%s: 0x%08X",stage,code);
         return nullptr;
     };
+    if (!warmup && (!color_source || !depth_source)) return fail("missing frame input",0);
     if (!presentation) {
         presentation=new (std::nothrow) PresentState();
         if (!presentation) return fail("allocation failed",0);
@@ -244,6 +246,18 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
         ctx->ClearUnorderedAccessViewFloat(p.motion_uav.Get(),zero);
         p.initialized=true;
     }
+    if (warmup) {
+        // Prime inference with valid synthetic resources before gameplay.
+        // Never retain synthetic history or present the synthetic image.
+        const float gray[4]={0.25f,0.25f,0.25f,1.0f}, z[4]={0.5f,0,0,0}, zero[4]={};
+        ctx->ClearUnorderedAccessViewFloat(p.color_uav.Get(),gray);
+        ctx->ClearUnorderedAccessViewFloat(p.depth_uav.Get(),z);
+        ctx->ClearUnorderedAccessViewFloat(p.motion_uav.Get(),zero);
+        if (temporal) {
+            const float one[4]={1,1,1,1};
+            ctx->ClearUnorderedAccessViewFloat(p.bias_uav.Get(),one);
+        }
+    } else {
     ctx->OMSetRenderTargets(0,nullptr,nullptr);
     ID3D11ShaderResourceView *inputs[]={color_source,depth_source}, *no_inputs[2]={};
     ID3D11UnorderedAccessView *outputs[]={p.color_uav.Get(),p.depth_uav.Get()}, *no_outputs[2]={};
@@ -254,8 +268,9 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
     ctx->CSSetShaderResources(0,2,no_inputs);
     ctx->CSSetUnorderedAccessViews(0,2,no_outputs,nullptr);
     ctx->CSSetShader(nullptr,nullptr,0);
-    bool reset=!temporal || !p.have_history || frame!=p.last_frame+1u;
-    if (temporal) {
+    }
+    bool reset=warmup || !temporal || !p.have_history || frame!=p.last_frame+1u;
+    if (temporal && !warmup) {
         auto dispatch = [&](ID3D11ComputeShader *cs,UINT ns,ID3D11ShaderResourceView **srvs,
                             UINT nu,ID3D11UnorderedAccessView **uavs,UINT gx,UINT gy) {
             ID3D11ShaderResourceView *empty_s[3]={};
@@ -295,7 +310,8 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
     eval.InFrameTimeDeltaInMsec=1000.0f/120.0f;
     auto result=NGX_D3D11_EVALUATE_DLSS_EXT(ctx,p.handle,p.params,&eval);
     if (NVSDK_NGX_FAILED(result)) return fail("frame evaluation failed",(unsigned)result);
-    if (temporal) { p.have_history=true; p.last_frame=frame; p.current=1-p.current; }
+    if (temporal && !warmup) { p.have_history=true; p.last_frame=frame; p.current=1-p.current; }
+    if (warmup) p.have_history=false;
     std::snprintf(message,capacity,"evaluation success 0x%08X; history=%s",(unsigned)result,reset?"reset":"retained");
     return p.output_srv.Get(); // borrowed; retained by persistent bridge
 }
