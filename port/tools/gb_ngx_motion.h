@@ -23,7 +23,8 @@ Texture2D<float2> current : register(t0);
 Texture2D<float2> previous : register(t1);
 RWTexture2D<float4> tiles : register(u0);
 float2 get_sample(Texture2D<float2> t,int2 p) {
-    return t.Load(int3(clamp(p,int2(0,0),int2(639,359)),0));
+    uint w,h; t.GetDimensions(w,h);
+    return t.Load(int3(clamp(p,int2(0,0),int2(w,h)-1),0));
 }
 float cost(int2 p,int2 v,float2 a,float2 b,float2 c,float2 d,float2 e) {
     float2 x=get_sample(previous,p+v)-a;
@@ -76,7 +77,7 @@ void main(uint3 id:SV_DispatchThreadID) {
     float4 m=tiles.Load(int3(id.xy/16,0));
     int2 p=int2(id.xy)+int2(m.xy);
     bool outside=any(p<int2(0,0)) || any(p>=int2(w,h));
-    float prev=previous.Load(int3(clamp(p/4,int2(0,0),int2(639,359)),0)).x;
+    float prev=previous.Load(int3(clamp(p/4,int2(0,0),int2(w/4,h/4)-1),0)).x;
     float luma=dot(color.Load(int3(id.xy,0)).rgb,float3(0.299,0.587,0.114));
     vectors[id.xy]=outside?float2(0,0):m.xy;
     bias[id.xy]=outside?1.0:max(m.z,saturate((abs(luma-prev)-0.05)*6.0));
