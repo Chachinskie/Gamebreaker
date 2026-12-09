@@ -888,10 +888,50 @@ int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t
     return 1;
 }
 
-void gb_vsh_gpu_draw(const GbVshGeometry *g)
+/* A separate optional shader; compile failure leaves the checked vertex path
+ * untouched. It runs only after the original self-check has completed. */
+static ID3D11GeometryShader *skin_subdivide;
+static int subdivide_tried;
+static unsigned subdivide_draws;
+static int vp_subdivide_ready(void)
 {
+    ID3DBlob *b=NULL,*err=NULL;
+    HRESULT hr;
+    const char *e;
+    if(subdivide_tried) return skin_subdivide!=NULL;
+    subdivide_tried=1;
+    e=getenv("GB_GEOMETRY");
+    if(!e || strcmp(e,"1")) return 0;
+    hr=D3DCompile(GB_VSH_HLSL,sizeof GB_VSH_HLSL-1,"gb_vsh",NULL,NULL,
+         "gs_skin_subdivide","gs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,&err);
+    if(SUCCEEDED(hr)) hr=ID3D11Device_CreateGeometryShader(VP.dev,
+         ID3D10Blob_GetBufferPointer(b),ID3D10Blob_GetBufferSize(b),NULL,&skin_subdivide);
+    if(FAILED(hr)) {
+        char msg[300];
+        gb_log("[GEOMETRY] subdivision unavailable (0x%08lX): %s; original mesh retained\n",
+            (unsigned long)hr,gb_log_shader_message(err?(const char *)ID3D10Blob_GetBufferPointer(err):"",msg,sizeof msg));
+    } else gb_log("[GEOMETRY] GPU curved 4x subdivision ready\n");
+    if(b) ID3D10Blob_Release(b);
+    if(err) ID3D10Blob_Release(err);
+    return skin_subdivide!=NULL;
+}
+
+void gb_vsh_gpu_draw(const GbVshGeometry *g,int eligible)
+{
+    int use=eligible && (g->topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+            g->topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) && vp_subdivide_ready();
     ID3D11DeviceContext_IASetPrimitiveTopology(VP.ctx, (D3D11_PRIMITIVE_TOPOLOGY)g->topology);
+    if(use) {
+        ID3D11Buffer *buffers[2]={VP.cb_const,VP.cb_batch};
+        ID3D11DeviceContext_GSSetConstantBuffers(VP.ctx,2,2,buffers);
+        ID3D11DeviceContext_GSSetShader(VP.ctx,skin_subdivide,NULL,0);
+    }
     ID3D11DeviceContext_DrawIndexed(VP.ctx, g->nidx, g->ibase / 4u, 0);
+    if(use) {
+        ID3D11DeviceContext_GSSetShader(VP.ctx,NULL,NULL,0);
+        if(++subdivide_draws==1 || subdivide_draws%10000u==0)
+            gb_log("[GEOMETRY] subdivided eligible draws=%u (up to 4x triangles per draw)\n",subdivide_draws);
+    }
 }
 
 
