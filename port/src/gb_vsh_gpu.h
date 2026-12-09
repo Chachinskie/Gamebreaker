@@ -58,7 +58,7 @@ int gb_vsh_gpu_bind(const Nv2aProgramBatch *pb, const GbVshGeometry *g, uint32_t
                     const float su[4], const float sv[4]);
 
 /* Draw what gb_vsh_gpu_bind bound. */
-void gb_vsh_gpu_draw(const GbVshGeometry *g);
+void gb_vsh_gpu_draw(const GbVshGeometry *g,int eligible);
 
 /* Once a frame, from the back end's flip. */
 void gb_vsh_gpu_frame(uint32_t frame);
