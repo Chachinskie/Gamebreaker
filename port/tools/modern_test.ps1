@@ -1,5 +1,5 @@
 # Run from any working directory. No original assets or installed mods are changed.
-param([ValidateSet("Modern","Baseline")][string]$Profile="Modern", [switch]$SkipBuild, [switch]$Geometry, [switch]$Capture, [switch]$NoDLAA, [switch]$NoContact)
+param([ValidateSet("Modern","Baseline")][string]$Profile="Modern", [switch]$SkipBuild, [switch]$Geometry, [switch]$Capture, [switch]$NoDLAA, [switch]$NoContact, [switch]$ValidateReplacement)
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
@@ -50,6 +50,16 @@ $capturePath=Join-Path $captureDir ("character_"+(Get-Date -Format "yyyyMMdd_HHm
 $env:GB_MESH_CAPTURE=if ($Capture -and $Profile -eq "Modern") { "1" } else { "0" }
 $env:GB_MESH_CAPTURE_FILE=$capturePath
 "GB_MESH_CAPTURE=$env:GB_MESH_CAPTURE" | Add-Content $report
+Remove-Item Env:GB_REPLACEMENT_KEYS -ErrorAction SilentlyContinue
+if ($ValidateReplacement) {
+    $latest=Get-ChildItem -LiteralPath $captureDir -Filter "*.gbm" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $latest) { throw "No existing GBM mesh capture found in $captureDir" }
+    $keyPath=Join-Path $out "replacement_keys.txt"
+    & py -3.12 (Join-Path $root "port\tools\mesh_match_keys.py") $latest.FullName $keyPath
+    if ($LASTEXITCODE -ne 0) { throw "Mesh match key generation failed" }
+    $env:GB_REPLACEMENT_KEYS=$keyPath
+    "Replacement identity validation: $($latest.Name)" | Add-Content $report
+}
 $started=Get-Date
 Write-Host "Play a match, note FPS, take a screenshot, then close the game."
 try {
@@ -60,7 +70,7 @@ try {
 }
 if ((Test-Path $log) -and ((Get-Item $log).LastWriteTime -ge $started.AddSeconds(-2))) {
     "--- Relevant runtime log ---" | Add-Content $report
-    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|GEOMETRY|MESH|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
+    Get-Content $log | Where-Object { $_ -match '\[(D3D11|VSH-GPU|MODERN|GEOMETRY|MESH|REPLACEMENT|MATERIALS|REALISM|DLSS-DISPLAY|MODS|CRASH)\]|error|failed|exception|fallback|fps' } | Add-Content $report
     "--- Last 40 log lines ---" | Add-Content $report
     Get-Content $log -Tail 40 | Add-Content $report
 } else { "No fresh runtime log found." | Add-Content $report }
@@ -73,4 +83,5 @@ if ($env:GB_MESH_CAPTURE -eq "1") {
     } else { "[MESH] No capture produced; play a match for longer." | Add-Content $report }
 }
 Write-Host "Diagnostic report: $report"
+if ($ValidateReplacement) { Get-Content $report | Select-String -SimpleMatch "[REPLACEMENT]" | Select-Object -Last 45 }
 Get-Content $report -Tail 35
