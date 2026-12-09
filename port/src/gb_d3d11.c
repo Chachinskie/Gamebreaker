@@ -1171,6 +1171,41 @@ static const char GB_HLSL[] =
 "        for (uint x = 0u; x < nx; x++)\n"
 "            acc += t0.Sample(s0, i.uv + ((float2(x, y) + 0.5) / float2(nx, ny) - 0.5) * pp.xy).rgb;\n"
 "    return float4(acc / (float)(nx * ny), 1);\n"
+"}\n"
+"float gb_contact_depth(int2 p, int2 hi) {\n"
+"    return t0.Load(int3(clamp(p,int2(0,0),hi),0)).r;\n"
+"}\n"
+"float gb_contact_pair(float z, float a, float b) {\n"
+"    // Cancel depth slope on a flat surface; reject distant discontinuities.\n"
+"    float denom = max(1.0-z,0.00001);\n"
+"    float da=(z-a)/denom, db=(z-b)/denom;\n"
+"    float nearA=smoothstep(0.001,0.025,da)*(1.0-smoothstep(0.08,0.22,da));\n"
+"    float nearB=smoothstep(0.001,0.025,db)*(1.0-smoothstep(0.08,0.22,db));\n"
+"    float concave=smoothstep(0.001,0.025,da+db);\n"
+"    return max(nearA,nearB)*concave;\n"
+"}\n"
+"float4 ps_contact(PO i) : SV_Target {\n"
+"    uint w,h; t0.GetDimensions(w,h);\n"
+"    int2 hi=int2(w,h)-1;\n"
+"    int2 p=clamp(int2(i.uv*float2(w,h)),int2(0,0),hi);\n"
+"    float z=gb_contact_depth(p,hi);\n"
+"    if (z>=0.999999 || z<=0.0) return float4(1,1,1,1);\n"
+"    float oc=0.0;\n"
+"    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(4,0),hi),gb_contact_depth(p-int2(4,0),hi));\n"
+"    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(0,4),hi),gb_contact_depth(p-int2(0,4),hi));\n"
+"    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(9,9),hi),gb_contact_depth(p-int2(9,9),hi));\n"
+"    oc+=gb_contact_pair(z,gb_contact_depth(p+int2(9,-9),hi),gb_contact_depth(p-int2(9,-9),hi));\n"
+"    return float4(1.0-0.18*saturate(oc*0.5),0,0,1);\n"
+"}\n"
+"float4 ps_realism(PO i) : SV_Target {\n"
+"    float3 c=ps_present(i).rgb;\n"
+"    float ao=t1.Sample(s0,i.uv).r;\n"
+"    // The legacy image is already lit; apply subtle contact shading only.\n"
+"    return float4(c*ao,1);\n"
+"}\n"
+"float4 ps_contact_debug(PO i) : SV_Target {\n"
+"    float v=saturate((1.0-t1.Sample(s0,i.uv).r)*5.0);\n"
+"    return float4(1.0-v,1.0-v,1.0-v,1);\n"
 "}\n";
 
 /* The constant buffer above, as C sees it. */
@@ -3373,6 +3408,89 @@ static void read_display(void)
 /* The game's picture into the window's buffer, then the port's overlay over
  * it (gb_overlay.c). Shared by a game frame (gb_flip) and the start screen's
  * own frames while the game is held (gb_d3d11_reflip). */
+/* Experimental contact occlusion: half-resolution depth pass, composited
+ * over the already lit scene. No projection or material data is available
+ * here, so this is deliberately not full world-space SSAO/PBR. */
+static ID3D11PixelShader *gb_contact_ps, *gb_realism_ps, *gb_contact_debug_ps;
+static ID3D11Texture2D *gb_contact_tex;
+static ID3D11RenderTargetView *gb_contact_rtv;
+static ID3D11ShaderResourceView *gb_contact_srv;
+static unsigned gb_contact_w, gb_contact_h;
+static int gb_realism_mode = -1, gb_realism_failed;
+static unsigned gb_contact_frames;
+static int gb_realism_prepare(ID3D11ShaderResourceView *upscaled)
+{
+    GbDepth *depth = NULL;
+    unsigned w, h;
+    int i;
+    HRESULT hr;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_VIEWPORT vp;
+    ID3D11ShaderResourceView *none[4] = {NULL,NULL,NULL,NULL};
+    if (gb_realism_mode < 0) {
+        const char *e=getenv("GB_REALISM");
+        gb_realism_mode = e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+    }
+    if (!gb_realism_mode || gb_realism_failed || !upscaled ||
+        !G.has3d_cur || !G.present || G.present->last_frame != G.frame ||
+        G.present->va != 0x00088000u || G.msaa != 1) return 0;
+    for (i=0;i<GB_MAX_DEPTHS;i++) {
+        GbDepth *d=&G.depths[i];
+        if (d->srv && d->va==0x00538000u && d->last_frame==G.frame &&
+            d->w==G.present->rw && d->h==G.present->rh) {depth=d; break;}
+    }
+    if (!depth) return 0;
+    w=(depth->w+1)/2; h=(depth->h+1)/2;
+    if (!gb_contact_ps) {
+        const char *entries[]={"ps_contact","ps_realism","ps_contact_debug"};
+        ID3D11PixelShader **out[]={&gb_contact_ps,&gb_realism_ps,&gb_contact_debug_ps};
+        for(i=0;i<3;i++) {
+            ID3DBlob *b=compile(entries[i],"ps_5_0");
+            if (!b) goto fail;
+            hr=ID3D11Device_CreatePixelShader(G.dev,ID3D10Blob_GetBufferPointer(b),
+                   ID3D10Blob_GetBufferSize(b),NULL,out[i]);
+            ID3D10Blob_Release(b);
+            if (FAILED(hr)) goto fail;
+        }
+    }
+    if (gb_contact_w!=w || gb_contact_h!=h || !gb_contact_srv) {
+        if(gb_contact_srv) ID3D11ShaderResourceView_Release(gb_contact_srv);
+        if(gb_contact_rtv) ID3D11RenderTargetView_Release(gb_contact_rtv);
+        if(gb_contact_tex) ID3D11Texture2D_Release(gb_contact_tex);
+        gb_contact_srv=NULL; gb_contact_rtv=NULL; gb_contact_tex=NULL;
+        memset(&td,0,sizeof td);
+        td.Width=w; td.Height=h; td.MipLevels=1; td.ArraySize=1;
+        td.Format=DXGI_FORMAT_R8_UNORM; td.SampleDesc.Count=1;
+        td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        if(FAILED(ID3D11Device_CreateTexture2D(G.dev,&td,NULL,&gb_contact_tex)) ||
+           FAILED(ID3D11Device_CreateRenderTargetView(G.dev,(ID3D11Resource*)gb_contact_tex,NULL,&gb_contact_rtv)) ||
+           FAILED(ID3D11Device_CreateShaderResourceView(G.dev,(ID3D11Resource*)gb_contact_tex,NULL,&gb_contact_srv))) goto fail;
+        gb_contact_w=w; gb_contact_h=h;
+        gb_log("[REALISM] contact occlusion ready: %ux%u, mode=%d\n",w,h,gb_realism_mode);
+    }
+    ID3D11DeviceContext_PSSetShaderResources(G.ctx,0,4,none);
+    ID3D11DeviceContext_OMSetRenderTargets(G.ctx,1,&gb_contact_rtv,NULL);
+    vp.TopLeftX=vp.TopLeftY=0; vp.Width=(float)w; vp.Height=(float)h; vp.MinDepth=0; vp.MaxDepth=1;
+    ID3D11DeviceContext_RSSetViewports(G.ctx,1,&vp);
+    ID3D11DeviceContext_IASetInputLayout(G.ctx,NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(G.ctx,G.vs_present,NULL,0);
+    ID3D11DeviceContext_PSSetShader(G.ctx,gb_contact_ps,NULL,0);
+    ID3D11DeviceContext_PSSetShaderResources(G.ctx,0,1,&depth->srv);
+    ID3D11DeviceContext_RSSetState(G.ctx,G.raster);
+    ID3D11DeviceContext_OMSetBlendState(G.ctx,NULL,NULL,0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(G.ctx,NULL,0);
+    ID3D11DeviceContext_Draw(G.ctx,3,0);
+    ID3D11DeviceContext_PSSetShaderResources(G.ctx,0,4,none);
+    if (++gb_contact_frames==1 || gb_contact_frames%600u==0)
+        gb_log("[REALISM] contact frames=%u\n",gb_contact_frames);
+    return 1;
+fail:
+    gb_realism_failed=1;
+    gb_log("[REALISM] initialization failed; original presentation retained\n");
+    return 0;
+}
+
 static void show_picture(ID3D11ShaderResourceView *upscaled)
 {
     static const float black[4] = { 0, 0, 0, 1 };
@@ -3381,6 +3499,7 @@ static void show_picture(ID3D11ShaderResourceView *upscaled)
     if (G.present && gb_dlss_trace())
         gb_log("[DLSS-TRACE] frame %u present color=%08X storage=%ux%u output=%.0fx%.0f 3D=%d\n",
                G.frame, G.present->va, G.present->rw, G.present->rh, G.view_w, G.view_h, G.has3d_cur);
+    int realism = gb_realism_prepare(upscaled);
     target_resolve(G.present);          /* GB_D3D11_MSAA: the samples into the picture shown */
     ID3D11DeviceContext_OMSetRenderTargets(G.ctx, 1, &G.back_rtv, NULL);
     /* Black first: the bars, and a flip-model buffer starts undefined. */
@@ -3409,9 +3528,10 @@ static void show_picture(ID3D11ShaderResourceView *upscaled)
         ID3D11DeviceContext_IASetInputLayout(G.ctx, NULL);
         ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ID3D11DeviceContext_VSSetShader(G.ctx, G.vs_present, NULL, 0);
-        ID3D11DeviceContext_PSSetShader(G.ctx, G.ps_present, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(G.ctx, realism ? (gb_realism_mode==2 ? gb_contact_debug_ps : gb_realism_ps) : G.ps_present, NULL, 0);
         ID3D11ShaderResourceView *picture = upscaled ? upscaled : G.present->srv;
         ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 1, &picture);
+        if (realism) ID3D11DeviceContext_PSSetShaderResources(G.ctx,1,1,&gb_contact_srv);
         ID3D11DeviceContext_PSSetSamplers(G.ctx, 0, 1, &G.present_sampler);
         ID3D11DeviceContext_RSSetState(G.ctx, G.raster);
         ID3D11DeviceContext_OMSetBlendState(G.ctx, NULL, NULL, 0xFFFFFFFFu);
