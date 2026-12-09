@@ -23,6 +23,7 @@ struct VO {
     float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1; float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3;
     float2 clip : SV_ClipDistance0;
     float4 skinNormal : TEXCOORD4;  // xyz: animated normal; w: validated program
+    float4 skinPosition : TEXCOORD5; // animated position before projection
 };
 
 #define F_INF  asfloat(0x7F800000u)
@@ -88,6 +89,7 @@ VO vsp(VI i)
     O[3].w = 1.0; O[4].w = 1.0;
     O[9].w = 1.0; O[10].w = 1.0; O[11].w = 1.0; O[12].w = 1.0;
     int a0 = 0;
+    float3 animatedPosition = float3(0,0,0);
 
     [loop] for (uint s = vf.x; s < 136u; s++) {
         uint w1 = prog[s].y, w2 = prog[s].z, w3 = prog[s].w;
@@ -209,6 +211,7 @@ VO vsp(VI i)
             else if (oa < 13u)
                 O[oa] = wm(O[oa], src, omask);
         }
+        if (s == 7u) animatedPosition = R[0].xzw;
         if ((w3 & 1u) != 0u)
             break;
     }
@@ -243,6 +246,7 @@ VO vsp(VI i)
     // Only expose R11 for the exact captured 20-instruction skinning program.
     // Its instruction 13 normalizes the transformed attribute-4 normal.
     o.skinNormal = float4(0,0,0,0);
+    o.skinPosition = float4(0,0,0,0);
     if (vf.x == 0u && (vf.y & 0x18u) == 0x18u &&
         all(prog[0].yzw == uint3(0x01a00600u, 0x38001000u, 0x20000000u)) &&
         all(prog[1].yzw == uint3(0x02378255u, 0xcc00106cu, 0x6400f84cu)) &&
@@ -266,7 +270,61 @@ VO vsp(VI i)
         all(prog[19].yzw == uint3(0x0087601au, 0xc400286au, 0xf0b0e801u))) {
         float3 n = R[11].xyz;
         float n2 = dot(n,n);
-        if (n2 > 0.25 && n2 < 4.0) o.skinNormal = float4(n * rsqrt(n2),1.0);
+        if (n2 > 0.25 && n2 < 4.0) {
+            o.skinNormal = float4(n * rsqrt(n2),1.0);
+            o.skinPosition = float4(animatedPosition,1.0);
+        }
     }
     return o;
+}
+
+// Four-triangle, post-skinning Phong-style subdivision. Edge midpoints
+// depend only on their endpoints. Clip-space corrections use the exact
+// projection and viewport constants of the matched legacy program.
+VO skin_mid(VO a,VO b)
+{
+    VO o;
+    o.pos=(a.pos+b.pos)*0.5;
+    o.col=(a.col+b.col)*0.5;
+    o.spec=(a.spec+b.spec)*0.5;
+    o.fog=(a.fog+b.fog)*0.5;
+    o.tc0=(a.tc0+b.tc0)*0.5;
+    o.tc1=(a.tc1+b.tc1)*0.5;
+    o.tc2=(a.tc2+b.tc2)*0.5;
+    o.tc3=(a.tc3+b.tc3)*0.5;
+    o.clip=(a.clip+b.clip)*0.5;
+    o.skinNormal=(a.skinNormal+b.skinNormal)*0.5;
+    o.skinPosition=(a.skinPosition+b.skinPosition)*0.5;
+    float3 m=o.skinPosition.xyz;
+    float3 na=a.skinNormal.xyz, nb=b.skinNormal.xyz;
+    float3 pa=a.skinPosition.xyz,pb=b.skinPosition.xyz;
+    float3 delta=-0.5*(dot(m-pa,na)*na+dot(m-pb,nb)*nb);
+    // Conservative curvature limit for seams and narrow facial features.
+    float maxOffset=0.035*length(pb-pa);
+    delta*=min(1.0,maxOffset/max(length(delta),1e-8));
+    float4 d=float4(delta,0);
+    float4 q=float4(dot(d,kc[180]),dot(d,kc[181]),dot(d,kc[182]),dot(d,kc[183]));
+    float3 screenDelta=q.xyz*kc[58].xyz+kc[59].xyz*q.w;
+    float4 clipDelta=float4(screenDelta.x*pscale.x*pscale.z-q.w,
+        q.w-screenDelta.y*pscale.y*pscale.w,screenDelta.z*pz.x,q.w);
+    o.pos+=clipDelta;
+    o.clip+=float2(q.w,screenDelta.z-pz.y*q.w);
+    o.skinPosition.xyz+=delta;
+    return o;
+}
+[maxvertexcount(12)]
+void gs_skin_subdivide(triangle VO inputTri[3],inout TriangleStream<VO> outputTri)
+{
+    VO a=inputTri[0],b=inputTri[1],c=inputTri[2];
+    if (min(a.skinNormal.w,min(b.skinNormal.w,c.skinNormal.w))<0.99 ||
+        min(a.pos.w,min(b.pos.w,c.pos.w))<=0.001 ||
+        min(a.clip.y,min(b.clip.y,c.clip.y))<=0.0) {
+        outputTri.Append(a); outputTri.Append(b); outputTri.Append(c);
+        outputTri.RestartStrip(); return;
+    }
+    VO ab=skin_mid(a,b),bc=skin_mid(b,c),ca=skin_mid(c,a);
+    outputTri.Append(a); outputTri.Append(ab); outputTri.Append(ca); outputTri.RestartStrip();
+    outputTri.Append(ab); outputTri.Append(b); outputTri.Append(bc); outputTri.RestartStrip();
+    outputTri.Append(ca); outputTri.Append(bc); outputTri.Append(c); outputTri.RestartStrip();
+    outputTri.Append(ab); outputTri.Append(bc); outputTri.Append(ca); outputTri.RestartStrip();
 }
