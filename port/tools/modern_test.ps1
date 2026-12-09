@@ -46,9 +46,9 @@ $log=Join-Path $root "logs\game.log"
 if (-not (Test-Path $exe)) { "Executable missing" | Add-Content $report; throw "Executable missing: $exe" }
 $captureDir=Join-Path $out "mesh_captures"
 New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
-$capture=Join-Path $captureDir ("character_"+(Get-Date -Format "yyyyMMdd_HHmmss_fff")+".gbm")
+$capturePath=Join-Path $captureDir ("character_"+(Get-Date -Format "yyyyMMdd_HHmmss_fff")+".gbm")
 $env:GB_MESH_CAPTURE=if ($Capture -and $Profile -eq "Modern") { "1" } else { "0" }
-$env:GB_MESH_CAPTURE_FILE=$capture
+$env:GB_MESH_CAPTURE_FILE=$capturePath
 "GB_MESH_CAPTURE=$env:GB_MESH_CAPTURE" | Add-Content $report
 $started=Get-Date
 Write-Host "Play a match, note FPS, take a screenshot, then close the game."
@@ -65,9 +65,9 @@ if ((Test-Path $log) -and ((Get-Item $log).LastWriteTime -ge $started.AddSeconds
     Get-Content $log -Tail 40 | Add-Content $report
 } else { "No fresh runtime log found." | Add-Content $report }
 if ($env:GB_MESH_CAPTURE -eq "1") {
-    if (Test-Path $capture) {
+    if (Test-Path $capturePath) {
         try {
-            & py -3.12 (Join-Path $root "port\tools\export_character_mesh.py") $capture 2>&1 | Tee-Object -FilePath $report -Append
+            & py -3.12 (Join-Path $root "port\tools\export_character_mesh.py") $capturePath 2>&1 | Tee-Object -FilePath $report -Append
             "Mesh exporter exit: $LASTEXITCODE" | Add-Content $report
         } catch { "Mesh exporter error: $_" | Add-Content $report }
     } else { "[MESH] No capture produced; play a match for longer." | Add-Content $report }
