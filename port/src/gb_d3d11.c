@@ -1092,6 +1092,73 @@ static const char GB_HLSL[] =
 "    linear_color+=spec*float3(1.0,0.96,0.90)*smoothstep(0.015,0.12,max(color.r,max(color.g,color.b)));\n"
 "    return sqrt(saturate(linear_color));\n"
 "}\n"
+"// Higher quality material response. Reconstruct an approximate camera-space\n"
+"// tangent frame from perspective and UV derivatives. No world-space lights,\n"
+"// true albedo, or original surface normals are supplied by the legacy path.\n"
+"float3 gb_surface_hq(VO i, float3 base, uint kind) {\n"
+"    float2 uv=i.tc0.xy/(i.tc0.w!=0.0 ? i.tc0.w : 1.0);\n"
+"    float w=1.0/max(i.pos.w,0.000001);\n"
+"    float2 xy=(i.pos.xy*material_view.xy*2.0-1.0)*float2(material_view.z,-1.0);\n"
+"    float3 pos=float3(xy*w,w);\n"
+"    float3 dx=ddx(pos),dy=ddy(pos);\n"
+"    float2 ux=ddx(uv),uy=ddy(uv);\n"
+"    float3 nn=cross(dx,dy);\n"
+"    float n2=dot(nn,nn);\n"
+"    float3 n=nn*rsqrt(max(n2,1e-20));\n"
+"    if(n.z>0.0)n=-n;\n"
+"    float3 viewDir=-pos*rsqrt(max(dot(pos,pos),1e-20));\n"
+"    if(n2<1e-20)n=viewDir;\n"
+"    float det=ux.x*uy.y-ux.y*uy.x;\n"
+"    float orient=det<0.0?-1.0:1.0;\n"
+"    float3 t=(dx*uy.y-dy*ux.y)*orient;\n"
+"    t-=n*dot(t,n);\n"
+"    t*=rsqrt(max(dot(t,t),1e-20));\n"
+"    float3 bt=(dy*ux.x-dx*uy.x)*orient;\n"
+"    bt-=n*dot(bt,n)+t*dot(bt,t);\n"
+"    bt*=rsqrt(max(dot(bt,bt),1e-20));\n"
+"    float freq=kind==2u?160.0:kind==3u?112.0:192.0;\n"
+"    float2 p=uv*freq;\n"
+"    float fade=1.0-smoothstep(0.12,0.55,max(length(ddx(p)),length(ddy(p))));\n"
+"    float2 wave=p*6.2831853;\n"
+"    float2 slope=float2(cos(wave.x)*sin(wave.y),sin(wave.x)*cos(wave.y));\n"
+"    if(kind!=2u) {\n"
+"        float a=(p.x+p.y)*4.31+sin(p.x*2.13)*1.7;\n"
+"        float b=(p.x-p.y)*3.7;\n"
+"        slope=float2(cos(a)*sin(b),sin(a)*cos(b));\n"
+"    }\n"
+"    float relief=kind==1u?0.07:kind==2u?0.14:kind==3u?0.24:0.10;\n"
+"    if(abs(det)>1e-12) n=normalize(n+(t*slope.x+bt*slope.y)*relief*fade);\n"
+"    float3 lightDir=normalize(float3(-0.40,0.68,-0.58));\n"
+"    float3 halfDir=normalize(lightDir+viewDir);\n"
+"    float nv=max(saturate(dot(n,viewDir)),0.001);\n"
+"    float nl=saturate(dot(n,lightDir));\n"
+"    float nh=saturate(dot(n,halfDir));\n"
+"    float vh=saturate(dot(viewDir,halfDir));\n"
+"    float rough=kind==1u?0.38:kind==2u?0.80:kind==3u?0.65:kind==4u?0.55:0.88;\n"
+"    float alpha=rough*rough, a2=alpha*alpha;\n"
+"    float d=nh*nh*(a2-1.0)+1.0;\n"
+"    float distribution=a2/(3.14159265*d*d);\n"
+"    float k=(rough+1.0)*(rough+1.0)*0.125;\n"
+"    float geomV=nv/(nv*(1.0-k)+k);\n"
+"    float geomL=nl/(nl*(1.0-k)+k);\n"
+"    float fresnel=0.04+0.96*pow(1.0-vh,5.0);\n"
+"    float spec=min(distribution*geomV*geomL*fresnel/(4.0*nv*max(nl,0.001))*nl,0.18);\n"
+"    float3 rgb=max(base,0.0);\n"
+"    float3 energy=rgb*rgb;\n"
+"    float lum=dot(energy,float3(0.2126,0.7152,0.0722));\n"
+"    float visible=smoothstep(0.002,0.04,lum);\n"
+"    // Broad sky fill and warm key response layered over the existing lighting.\n"
+"    // Avoid crushing shadows or repainting skin color.\n"
+"    float sky=saturate(n.y*0.5+0.5);\n"
+"    float wrap=kind==1u?saturate((dot(n,lightDir)+0.25)/1.25):nl;\n"
+"    float3 tint=lerp(float3(0.94,0.98,1.05),float3(1.09,1.04,0.98),sky);\n"
+"    energy*=lerp(1.0,tint,0.55)*(0.96+0.12*wrap);\n"
+"    float intensity=kind==1u?0.85:kind==4u?0.55:0.22;\n"
+"    energy+=spec*intensity*visible*float3(1.0,0.97,0.92);\n"
+"    // Soft cloth sheen; skin wrap is a diffuse approximation, not SSS.\n"
+"    if(kind==2u)energy+=energy*(0.12*pow(1.0-nv,3.0)*nl);\n"
+"    return sqrt(saturate(energy));\n"
+"}\n"
 "#ifdef GB_A2C\n"
 "float4 ps(VO i, out uint cov : SV_Coverage) : SV_Target {\n"
 "    cov = 0xFFFFFFFFu;\n"
@@ -1192,7 +1259,10 @@ static const char GB_HLSL[] =
 "        if (!keep) discard;\n"
 "    }\n"
 "    uint material_kind=(flags >> 8u)&7u;\n"
-"    if (material_kind != 0u) c.rgb=gb_surface(i,c.rgb,material_kind);\n"
+"    if (material_kind != 0u) {\n"
+"        if (material_view.w > 1.5) c.rgb=gb_surface_hq(i,c.rgb,material_kind);\n"
+"        else c.rgb=gb_surface(i,c.rgb,material_kind);\n"
+"    }\n"
 "    return c;\n"
 "}\n"
 "struct PO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -2477,15 +2547,15 @@ static void texture_mods(GbTexture *c, const Nv2aTexture *t, const uint8_t *raw,
  * the view is a mod's picture (its levels are all the picture's). */
 /* Only known, reviewed texture fingerprints are eligible. Never classify
  * from RGB skin tone or apply to an unrecognized texture. */
+static int gb_material_mode=-1;
 static unsigned gb_material_kind(uint64_t fp)
 {
-    static int enabled=-1;
-    if (enabled<0) {
+    if (gb_material_mode<0) {
         const char *e=getenv("GB_MATERIALS");
-        enabled=e && !strcmp(e,"1");
-        if (enabled) gb_log("[MATERIALS] experimental surface response enabled\n");
+        gb_material_mode=e && !strcmp(e,"2") ? 2 : e && !strcmp(e,"1") ? 1 : 0;
+        if (gb_material_mode) gb_log("[MATERIALS] experimental surface response enabled, mode=%d\n",gb_material_mode);
     }
-    if (!enabled) return 0;
+    if (!gb_material_mode) return 0;
     switch(fp) {
     case 0x00ccb25c949e769cull:
     case 0x5cd037153772243bull:
@@ -3106,6 +3176,7 @@ static void gb_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     kb.material_view[0] = 1.0f / (float)t->rw;
     kb.material_view[1] = 1.0f / (float)t->rh;
     kb.material_view[2] = (float)t->rw / (float)t->rh;
+    kb.material_view[3] = (float)gb_material_mode;
     if ((flags >> 8) & 7u) {
         static unsigned seen;
         unsigned bit = 1u << ((flags >> 8) & 7u);
@@ -3295,6 +3366,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     kb.material_view[0] = 1.0f / (float)t->rw;
     kb.material_view[1] = 1.0f / (float)t->rh;
     kb.material_view[2] = (float)t->rw / (float)t->rh;
+    kb.material_view[3] = (float)gb_material_mode;
     if ((flags >> 8) & 7u) {
         static unsigned seen;
         unsigned bit = 1u << ((flags >> 8) & 7u);
