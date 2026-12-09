@@ -1,5 +1,5 @@
 # Run from any working directory. No original assets or installed mods are changed.
-param([ValidateSet("Modern","Baseline")][string]$Profile="Modern", [switch]$SkipBuild)
+param([ValidateSet("Modern","Baseline")][string]$Profile="Modern", [switch]$SkipBuild, [switch]$Geometry, [switch]$Capture, [switch]$NoDLAA, [switch]$NoContact)
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $root
@@ -27,9 +27,13 @@ $settings = @{
     GB_DLSS_LIVE_PROBE="0"; GB_DLSS_DISPLAY="1"; GB_DLSS_TEMPORAL="0";
     GB_DLAA="1"; GB_TEXTURE_DUMP="0"; GB_MODS="1";
     GB_MODS_DIR=(Join-Path $root "remaster_mods");
-    GB_NORMAL_TRACE="0"; GB_MATERIALS="5"; GB_REALISM="3"; GB_GEOMETRY="1"
+    GB_NORMAL_TRACE="0"; GB_MATERIALS="5"; GB_REALISM="3"; GB_GEOMETRY="0"
 }
 if ($Profile -eq "Baseline") { $settings.GB_MATERIALS="4"; $settings.GB_REALISM="1"; $settings.GB_GEOMETRY="0" }
+if ($Geometry -and $Profile -eq "Modern") { $settings.GB_GEOMETRY="1" }
+if ($NoDLAA) { $settings.GB_DLAA="0"; $settings.GB_DLSS_DISPLAY="0" }
+if ($NoContact) { $settings.GB_REALISM="0" }
+Write-Host "Geometry=$($settings.GB_GEOMETRY) DLAA=$($settings.GB_DLAA) Contact=$($settings.GB_REALISM)"
 foreach ($key in ($settings.Keys | Sort-Object)) {
     [Environment]::SetEnvironmentVariable($key,[string]$settings[$key],"Process")
     "$key=$($settings[$key])" | Add-Content $report
@@ -43,7 +47,7 @@ if (-not (Test-Path $exe)) { "Executable missing" | Add-Content $report; throw "
 $captureDir=Join-Path $out "mesh_captures"
 New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
 $capture=Join-Path $captureDir ("character_"+(Get-Date -Format "yyyyMMdd_HHmmss_fff")+".gbm")
-$env:GB_MESH_CAPTURE=if ($Profile -eq "Modern") { "1" } else { "0" }
+$env:GB_MESH_CAPTURE=if ($Capture -and $Profile -eq "Modern") { "1" } else { "0" }
 $env:GB_MESH_CAPTURE_FILE=$capture
 "GB_MESH_CAPTURE=$env:GB_MESH_CAPTURE" | Add-Content $report
 $started=Get-Date
