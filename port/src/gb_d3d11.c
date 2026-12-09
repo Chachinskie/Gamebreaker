@@ -1614,6 +1614,19 @@ static GbTarget *target_for(const Nv2aSurface *s)
     }
     memset(&td, 0, sizeof td);
     td.Width = real_width(w); td.Height = real_size(h); td.MipLevels = 1; td.ArraySize = 1;
+    /* Opt-in: the main Xbox 1280x480 render surfaces contain twice the
+     * nominal 640x480 horizontal sampling. Normalize their physical width
+     * for a square-pixel upscaler input, keeping the guest dimensions,
+     * viewport coordinate transforms and texture UVs unchanged.
+     * Other target sizes retain the original path. */
+    {
+        const char *normalize = getenv("GB_DLSS_NORMALIZE");
+        if (normalize && !strcmp(normalize, "1") && w == 1280 && h == 480) {
+            td.Width = real_width(w / 2u);
+            gb_log("[DLSS-PREP] normalized color=%08X guest=%ux%u storage=%ux%u\n",
+                   va, w, h, td.Width, td.Height);
+        }
+    }
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
