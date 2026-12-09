@@ -151,12 +151,14 @@ struct PresentState {
     bool have_history=false;
 };
 static PresentState *presentation=nullptr;
-extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v2(
+extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v3(
     ID3D11Device *dev, ID3D11DeviceContext *ctx,
     ID3D11ShaderResourceView *color_source, ID3D11ShaderResourceView *depth_source,
-    const wchar_t *data_path, unsigned frame, int temporal, char *message, unsigned capacity)
+    const wchar_t *data_path, unsigned frame, int temporal, int dlaa, char *message, unsigned capacity)
 {
-    constexpr UINT w=2560,h=1440,ow=3840,oh=2160;
+    constexpr UINT ow=3840,oh=2160;
+    const UINT w=dlaa?ow:2560,h=dlaa?oh:1440;
+    const UINT lw=w/4,lh=h/4,tw=(w+15)/16,th=(h+15)/16;
     const auto fail = [&](const char *stage, unsigned code) -> ID3D11ShaderResourceView * {
         std::snprintf(message,capacity,"%s: 0x%08X",stage,code);
         return nullptr;
@@ -200,9 +202,9 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v2(
                 return r;
             };
             for (int i=0;i<2;i++)
-                if (FAILED(hr=tex(640,360,DXGI_FORMAT_R32G32_FLOAT,p.low[i],p.low_uav[i],&p.low_srv[i])))
+                if (FAILED(hr=tex(lw,lh,DXGI_FORMAT_R32G32_FLOAT,p.low[i],p.low_uav[i],&p.low_srv[i])))
                     return fail("motion history allocation failed",(unsigned)hr);
-            if (FAILED(hr=tex(160,90,DXGI_FORMAT_R32G32B32A32_FLOAT,p.tiles,p.tiles_uav,&p.tiles_srv)) ||
+            if (FAILED(hr=tex(tw,th,DXGI_FORMAT_R32G32B32A32_FLOAT,p.tiles,p.tiles_uav,&p.tiles_srv)) ||
                 FAILED(hr=tex(w,h,DXGI_FORMAT_R8_UNORM,p.bias,p.bias_uav,nullptr)) ||
                 FAILED(hr=dev->CreateShaderResourceView(p.color.Get(),nullptr,p.color_srv.GetAddressOf())))
                 return fail("motion texture allocation failed",(unsigned)hr);
@@ -233,7 +235,7 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v2(
         NVSDK_NGX_DLSS_Create_Params create={};
         create.Feature.InWidth=w; create.Feature.InHeight=h;
         create.Feature.InTargetWidth=ow; create.Feature.InTargetHeight=oh;
-        create.Feature.InPerfQualityValue=NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        create.Feature.InPerfQualityValue=dlaa?NVSDK_NGX_PerfQuality_Value_DLAA:NVSDK_NGX_PerfQuality_Value_MaxQuality;
         create.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
                                     NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
         result=NGX_D3D11_CREATE_DLSS_EXT(ctx,&p.handle,p.params,&create);
@@ -268,14 +270,14 @@ extern "C" __declspec(dllexport) ID3D11ShaderResourceView *gb_ngx_present_v2(
         };
         ID3D11ShaderResourceView *down_inputs[]={color_source,depth_source};
         ID3D11UnorderedAccessView *down_outputs[]={p.low_uav[p.current].Get()};
-        dispatch(p.down.Get(),2,down_inputs,1,down_outputs,80,45);
+        dispatch(p.down.Get(),2,down_inputs,1,down_outputs,(lw+7)/8,(lh+7)/8);
         if (!reset) {
             ID3D11ShaderResourceView *match_inputs[]={p.low_srv[p.current].Get(),p.low_srv[1-p.current].Get()};
             ID3D11UnorderedAccessView *match_outputs[]={p.tiles_uav.Get()};
-            dispatch(p.match.Get(),2,match_inputs,1,match_outputs,20,12);
+            dispatch(p.match.Get(),2,match_inputs,1,match_outputs,(tw+7)/8,(th+7)/8);
             ID3D11ShaderResourceView *expand_inputs[]={p.tiles_srv.Get(),p.color_srv.Get(),p.low_srv[1-p.current].Get()};
             ID3D11UnorderedAccessView *expand_outputs[]={p.motion_uav.Get(),p.bias_uav.Get()};
-            dispatch(p.expand.Get(),3,expand_inputs,2,expand_outputs,160,90);
+            dispatch(p.expand.Get(),3,expand_inputs,2,expand_outputs,tw,th);
         } else {
             const float zero[4]={}, one[4]={1,1,1,1};
             ctx->ClearUnorderedAccessViewFloat(p.motion_uav.Get(),zero);
