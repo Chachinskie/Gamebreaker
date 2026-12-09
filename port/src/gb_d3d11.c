@@ -3489,8 +3489,8 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
 {
     typedef ID3D11ShaderResourceView *(*PresentFn)(ID3D11Device *, ID3D11DeviceContext *,
                           ID3D11ShaderResourceView *, ID3D11ShaderResourceView *,
-                          const wchar_t *, char *, unsigned);
-    static int enabled = -1, failed;
+                          const wchar_t *, unsigned, int, char *, unsigned);
+    static int enabled = -1, failed, temporal;
     static unsigned evaluated;
     static wchar_t dir[MAX_PATH];
     static HMODULE module;
@@ -3502,6 +3502,8 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
     if (enabled < 0) {
         const char *e = getenv("GB_DLSS_DISPLAY");
         enabled = e && !strcmp(e, "1");
+        e = getenv("GB_DLSS_TEMPORAL");
+        temporal = e && !strcmp(e, "1");
     }
     if (!enabled || failed || !G.has3d_cur || !G.present ||
         G.present->last_frame != G.frame || G.present->va != 0x00088000u ||
@@ -3538,7 +3540,7 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
                    (unsigned long)GetLastError());
             failed = 1; return NULL;
         }
-        present = (PresentFn)(void *)GetProcAddress(module, "gb_ngx_present_reset");
+        present = (PresentFn)(void *)GetProcAddress(module, "gb_ngx_present_v2");
         if (!present) {
             gb_log("[DLSS-DISPLAY] bridge export missing\n");
             failed = 1; return NULL;
@@ -3548,7 +3550,7 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
      * bind their own state; clear before and after evaluation to avoid
      * read/write binding conflicts. No CPU readback or Flush here. */
     ID3D11DeviceContext_ClearState(G.ctx);
-    output = present(G.dev, G.ctx, G.present->srv, depth->srv, dir, result, sizeof result);
+    output = present(G.dev, G.ctx, G.present->srv, depth->srv, dir, G.frame, temporal, result, sizeof result);
     ID3D11DeviceContext_ClearState(G.ctx);
     G.bound_target = NULL; G.bound_depth = NULL;
     if (!output) {
@@ -3556,8 +3558,8 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
         failed = 1; return NULL;
     }
     if (++evaluated == 1 || evaluated % 600u == 0)
-        gb_log("[DLSS-DISPLAY] frames=%u Quality 2560x1440 -> 3840x2160 (history reset): %s\n",
-               evaluated, result);
+        gb_log("[DLSS-DISPLAY] frames=%u Quality 2560x1440 -> 3840x2160 (%s): %s\n",
+               evaluated, temporal ? "estimated motion" : "history reset", result);
     return output;
 }
 
