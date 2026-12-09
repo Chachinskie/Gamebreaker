@@ -22,6 +22,7 @@ struct VO {
     float4 pos : SV_Position; float4 col : COLOR0; float4 spec : COLOR1; float fog : FOG;
     float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1; float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3;
     float2 clip : SV_ClipDistance0;
+    float4 skinNormal : TEXCOORD4;  // xyz: animated normal; w: validated program
 };
 
 #define F_INF  asfloat(0x7F800000u)
@@ -239,5 +240,33 @@ VO vsp(VI i)
     o.tc1 = float4(O[10].x * tscale[1].x, O[10].y * tscale[1].y, O[10].z, O[10].w);
     o.tc2 = float4(O[11].x * tscale[2].x, O[11].y * tscale[2].y, O[11].z, O[11].w);
     o.tc3 = float4(O[12].x * tscale[3].x, O[12].y * tscale[3].y, O[12].z, O[12].w);
+    // Only expose R11 for the exact captured 20-instruction skinning program.
+    // Its instruction 13 normalizes the transformed attribute-4 normal.
+    o.skinNormal = float4(0,0,0,0);
+    if (vf.x == 0u && (vf.y & 0x18u) == 0x18u &&
+        all(prog[0].yzw == uint3(0x01a00600u, 0x38001000u, 0x20000000u)) &&
+        all(prog[1].yzw == uint3(0x02378255u, 0xcc00106cu, 0x6400f84cu)) &&
+        all(prog[2].yzw == uint3(0x00ec001bu, 0x08361800u, 0x28000002u)) &&
+        all(prog[3].yzw == uint3(0x00ec201bu, 0x08363800u, 0x22000002u)) &&
+        all(prog[4].yzw == uint3(0x00ec401bu, 0x08365800u, 0x21000002u)) &&
+        all(prog[5].yzw == uint3(0x00ac081au, 0x48341800u, 0x28b00002u)) &&
+        all(prog[6].yzw == uint3(0x00ac281au, 0x48343800u, 0x24b00002u)) &&
+        all(prog[7].yzw == uint3(0x00ac481au, 0x48345800u, 0x22b00002u)) &&
+        all(prog[8].yzw == uint3(0x00f6802du, 0x04369800u, 0x20a08800u)) &&
+        all(prog[9].yzw == uint3(0x02a0041au, 0xb435686cu, 0xa1b0f81cu)) &&
+        all(prog[10].yzw == uint3(0x00f6a02du, 0x0436b800u, 0x20a04800u)) &&
+        all(prog[11].yzw == uint3(0x08f6c02du, 0x0436dbfeu, 0xd0a12800u)) &&
+        all(prog[12].yzw == uint3(0x00f6e02du, 0x0436f800u, 0x20a01800u)) &&
+        all(prog[13].yzw == uint3(0x0040001au, 0xb5fe2800u, 0x2eb00000u)) &&
+        all(prog[14].yzw == uint3(0x06b7001au, 0xb4351bffu, 0x18080000u)) &&
+        all(prog[15].yzw == uint3(0x00b7201au, 0xb4353800u, 0x24000000u)) &&
+        all(prog[16].yzw == uint3(0x0047401au, 0xc4355800u, 0x20b0e800u)) &&
+        all(prog[17].yzw == uint3(0x0097a000u, 0x0555baabu, 0x70a08850u)) &&
+        all(prog[18].yzw == uint3(0x0097a155u, 0x0555baabu, 0x70a04850u)) &&
+        all(prog[19].yzw == uint3(0x0087601au, 0xc400286au, 0xf0b0e801u))) {
+        float3 n = R[11].xyz;
+        float n2 = dot(n,n);
+        if (n2 > 0.25 && n2 < 4.0) o.skinNormal = float4(n * rsqrt(n2),1.0);
+    }
     return o;
 }
