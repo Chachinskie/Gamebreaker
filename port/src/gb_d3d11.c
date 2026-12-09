@@ -1205,6 +1205,8 @@ static ID3DBlob *compile(const char *entry, const char *target)
 
 /* ---- device ------------------------------------------------------------ */
 
+static ID3D11ShaderResourceView *gb_dlss_present(int warmup);
+
 static int gb_init_once(void)
 {
     DXGI_SWAP_CHAIN_DESC sd;
@@ -1509,6 +1511,13 @@ static int gb_init_once(void)
             G.res, G.period_ns > 0 ? "on" : "off",
             G.vsync_req < 0 ? "auto" : G.vsync_req ? "on" : "off");
     gb_vsh_gpu_init(G.dev, G.ctx, software);    /* one line in the log, on or off */
+    {
+        const char *warm = getenv("GB_DLSS_PREWARM");
+        if (warm && !strcmp(warm, "1")) {
+            gb_dlss_present(1);
+            QueryPerformanceCounter(&G.next);
+        }
+    }
     fflush(stderr);
     return 1;
 }
@@ -3485,7 +3494,7 @@ static void gb_dlss_live_probe(void)
 
 /* Experimental fixed-size presentation path. Use the original scaler if
  * unsupported, in menus, or on any SDK failure. The bridge owns the SRV. */
-static ID3D11ShaderResourceView *gb_dlss_present(void)
+static ID3D11ShaderResourceView *gb_dlss_present(int warmup)
 {
     typedef ID3D11ShaderResourceView *(*PresentFn)(ID3D11Device *, ID3D11DeviceContext *,
                           ID3D11ShaderResourceView *, ID3D11ShaderResourceView *,
@@ -3499,6 +3508,7 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
     ID3D11ShaderResourceView *output;
     char result[256] = {0};
     int i;
+    LARGE_INTEGER begin, end, freq;
     if (enabled < 0) {
         const char *e = getenv("GB_DLSS_DISPLAY");
         enabled = e && !strcmp(e, "1");
@@ -3507,7 +3517,10 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
         e = getenv("GB_DLAA");
         dlaa = e && !strcmp(e, "1");
     }
-    if (!enabled || failed || !G.has3d_cur || !G.present ||
+    if (!enabled || failed || G.msaa != 1) return NULL;
+    if (warmup && (G.view_w != 3840.0f || G.view_h != 2160.0f)) return NULL;
+    if (!warmup) {
+    if (!G.has3d_cur || !G.present ||
         G.present->last_frame != G.frame || G.present->va != 0x00088000u ||
         G.present->rw != (dlaa ? 3840u : 2560u) ||
         G.present->rh != (dlaa ? 2160u : 1440u) || G.msaa != 1 ||
@@ -3522,6 +3535,8 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
         }
     }
     if (!depth) return NULL;
+    }
+    QueryPerformanceCounter(&begin);
     if (!present) {
         wchar_t dll[MAX_PATH], *slash;
         DWORD len = GetModuleFileNameW(NULL, dir, MAX_PATH);
@@ -3543,7 +3558,7 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
                    (unsigned long)GetLastError());
             failed = 1; return NULL;
         }
-        present = (PresentFn)(void *)GetProcAddress(module, "gb_ngx_present_v3");
+        present = (PresentFn)(void *)GetProcAddress(module, "gb_ngx_present_v4");
         if (!present) {
             gb_log("[DLSS-DISPLAY] bridge export missing\n");
             failed = 1; return NULL;
@@ -3553,13 +3568,22 @@ static ID3D11ShaderResourceView *gb_dlss_present(void)
      * bind their own state; clear before and after evaluation to avoid
      * read/write binding conflicts. No CPU readback or Flush here. */
     ID3D11DeviceContext_ClearState(G.ctx);
-    output = present(G.dev, G.ctx, G.present->srv, depth->srv, dir, G.frame, temporal, dlaa, result, sizeof result);
+    output = present(G.dev, G.ctx, warmup ? NULL : G.present->srv,
+                     warmup ? NULL : depth->srv, dir, G.frame, temporal, dlaa, result, sizeof result);
     ID3D11DeviceContext_ClearState(G.ctx);
     G.bound_target = NULL; G.bound_depth = NULL;
     if (!output) {
         gb_log("[DLSS-DISPLAY] disabled after failure: %s\n", result);
         failed = 1; return NULL;
     }
+    if (warmup || evaluated == 0) {
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&freq);
+        gb_log("[DLSS-DISPLAY] %s CPU elapsed %.1f ms: %s\n",
+               warmup ? "startup prewarm" : "first gameplay evaluation",
+               1000.0 * (double)(end.QuadPart - begin.QuadPart) / (double)freq.QuadPart, result);
+    }
+    if (warmup) return NULL; /* never display synthetic image */
     if (++evaluated == 1 || evaluated % 600u == 0)
         gb_log("[DLSS-DISPLAY] frames=%u %s %ux%u -> 3840x2160 (%s): %s\n",
                evaluated, dlaa ? "DLAA" : "Quality", G.present->rw, G.present->rh,
@@ -3598,7 +3622,7 @@ static void gb_flip(void)
     {
         const char *display = getenv("GB_DLSS_DISPLAY");
         if (!(display && !strcmp(display, "1"))) gb_dlss_live_probe();
-        show_picture(gb_dlss_present());
+        show_picture(gb_dlss_present(0));
     }
     hr = IDXGISwapChain_Present(G.swap, G.sync, 0);
 presented:
