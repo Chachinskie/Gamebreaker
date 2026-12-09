@@ -3364,7 +3364,7 @@ static void read_display(void)
 /* The game's picture into the window's buffer, then the port's overlay over
  * it (gb_overlay.c). Shared by a game frame (gb_flip) and the start screen's
  * own frames while the game is held (gb_d3d11_reflip). */
-static void show_picture(void)
+static void show_picture(ID3D11ShaderResourceView *upscaled)
 {
     static const float black[4] = { 0, 0, 0, 1 };
     ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
@@ -3385,7 +3385,8 @@ static void show_picture(void)
          * larger than its rectangle (ps_present). */
         D3D11_MAPPED_SUBRESOURCE map;
         float pp[4];
-        double rx = (double)G.present->rw / G.view_w, ry = (double)G.present->rh / G.view_h;
+        double rx = upscaled ? 1.0 : (double)G.present->rw / G.view_w;
+        double ry = upscaled ? 1.0 : (double)G.present->rh / G.view_h;
         pp[0] = 1.0f / G.view_w;
         pp[1] = 1.0f / G.view_h;
         pp[2] = rx > 1.001 ? (float)(rx > 8.0 ? 8 : (int)ceil(rx)) : 1.0f;
@@ -3400,7 +3401,8 @@ static void show_picture(void)
         ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ID3D11DeviceContext_VSSetShader(G.ctx, G.vs_present, NULL, 0);
         ID3D11DeviceContext_PSSetShader(G.ctx, G.ps_present, NULL, 0);
-        ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 1, &G.present->srv);
+        ID3D11ShaderResourceView *picture = upscaled ? upscaled : G.present->srv;
+        ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 1, &picture);
         ID3D11DeviceContext_PSSetSamplers(G.ctx, 0, 1, &G.present_sampler);
         ID3D11DeviceContext_RSSetState(G.ctx, G.raster);
         ID3D11DeviceContext_OMSetBlendState(G.ctx, NULL, NULL, 0xFFFFFFFFu);
@@ -3481,6 +3483,84 @@ static void gb_dlss_live_probe(void)
     /* Keep the loaded bridge for process lifetime; NGX has shut down. */
 }
 
+/* Experimental fixed-size presentation path. Use the original scaler if
+ * unsupported, in menus, or on any SDK failure. The bridge owns the SRV. */
+static ID3D11ShaderResourceView *gb_dlss_present(void)
+{
+    typedef ID3D11ShaderResourceView *(*PresentFn)(ID3D11Device *, ID3D11DeviceContext *,
+                          ID3D11ShaderResourceView *, ID3D11ShaderResourceView *,
+                          const wchar_t *, char *, unsigned);
+    static int enabled = -1, failed;
+    static unsigned evaluated;
+    static wchar_t dir[MAX_PATH];
+    static HMODULE module;
+    static PresentFn present;
+    GbDepth *depth = NULL;
+    ID3D11ShaderResourceView *output;
+    char result[256] = {0};
+    int i;
+    if (enabled < 0) {
+        const char *e = getenv("GB_DLSS_DISPLAY");
+        enabled = e && !strcmp(e, "1");
+    }
+    if (!enabled || failed || !G.has3d_cur || !G.present ||
+        G.present->last_frame != G.frame || G.present->va != 0x00088000u ||
+        G.present->rw != 2560 || G.present->rh != 1440 || G.msaa != 1 ||
+        !G.present->srv || G.view_w != 3840.0f || G.view_h != 2160.0f)
+        return NULL;
+    for (i = 0; i < GB_MAX_DEPTHS; i++) {
+        GbDepth *d = &G.depths[i];
+        if (d->srv && d->va == 0x00538000u && d->last_frame == G.frame &&
+            d->w == G.present->rw && d->h == G.present->rh) {
+            depth = d;
+            break;
+        }
+    }
+    if (!depth) return NULL;
+    if (!present) {
+        wchar_t dll[MAX_PATH], *slash;
+        DWORD len = GetModuleFileNameW(NULL, dir, MAX_PATH);
+        if (!len || len >= MAX_PATH || !(slash = wcsrchr(dir, L'\\'))) {
+            gb_log("[DLSS-DISPLAY] cannot locate executable directory\n");
+            failed = 1; return NULL;
+        }
+        *slash = 0;
+        if (wcslen(dir) + 20 >= MAX_PATH) {
+            gb_log("[DLSS-DISPLAY] bridge path too long\n");
+            failed = 1; return NULL;
+        }
+        wcscpy(dll, dir);
+        wcscat(dll, L"\\gb_ngx_bridge.dll");
+        module = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                          LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!module) {
+            gb_log("[DLSS-DISPLAY] cannot load bridge: Windows error %lu\n",
+                   (unsigned long)GetLastError());
+            failed = 1; return NULL;
+        }
+        present = (PresentFn)(void *)GetProcAddress(module, "gb_ngx_present_reset");
+        if (!present) {
+            gb_log("[DLSS-DISPLAY] bridge export missing\n");
+            failed = 1; return NULL;
+        }
+    }
+    /* NGX can change pipeline bindings. The game and presenter explicitly
+     * bind their own state; clear before and after evaluation to avoid
+     * read/write binding conflicts. No CPU readback or Flush here. */
+    ID3D11DeviceContext_ClearState(G.ctx);
+    output = present(G.dev, G.ctx, G.present->srv, depth->srv, dir, result, sizeof result);
+    ID3D11DeviceContext_ClearState(G.ctx);
+    G.bound_target = NULL; G.bound_depth = NULL;
+    if (!output) {
+        gb_log("[DLSS-DISPLAY] disabled after failure: %s\n", result);
+        failed = 1; return NULL;
+    }
+    if (++evaluated == 1 || evaluated % 600u == 0)
+        gb_log("[DLSS-DISPLAY] frames=%u Quality 2560x1440 -> 3840x2160 (history reset): %s\n",
+               evaluated, result);
+    return output;
+}
+
 static void gb_flip(void)
 {
     ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
@@ -3509,8 +3589,11 @@ static void gb_flip(void)
     }
     if (!G.back_rtv || G.minimized || dropped_frame)
         goto presented;                 /* nothing to show it in: the game runs on */
-    gb_dlss_live_probe();
-    show_picture();
+    {
+        const char *display = getenv("GB_DLSS_DISPLAY");
+        if (!(display && !strcmp(display, "1"))) gb_dlss_live_probe();
+        show_picture(gb_dlss_present());
+    }
     hr = IDXGISwapChain_Present(G.swap, G.sync, 0);
 presented:
     gb_crash_frame(hr, G.dev, 1);       /* minimised too: the device can be lost all the same */
@@ -3647,7 +3730,7 @@ int gb_d3d11_reflip(void)
     if (G.ok && G.back_rtv && !G.minimized && G.swap) {
         sync_window();
         if (G.back_rtv) {
-            show_picture();
+            show_picture(NULL);
             gb_crash_frame(IDXGISwapChain_Present(G.swap, G.sync, 0), G.dev, 0);
             shown = 1;
         }
