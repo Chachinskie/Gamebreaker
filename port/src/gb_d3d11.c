@@ -71,6 +71,7 @@
  */
 #define COBJMACROS
 #include <windows.h>
+#include <wchar.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
@@ -3414,6 +3415,72 @@ static void show_picture(void)
     G.bound_depth = NULL;
 }
 
+/* Diagnostic only: feed one real 3D frame into NGX on the renderer's own
+ * device. Keep the normal presentation path even on success. */
+static void gb_dlss_live_probe(void)
+{
+    typedef int (*ProbeFn)(ID3D11Device *, ID3D11DeviceContext *,
+                          ID3D11ShaderResourceView *, ID3D11ShaderResourceView *,
+                          const wchar_t *, char *, unsigned);
+    static int enabled = -1, attempted;
+    GbDepth *depth = NULL;
+    wchar_t dir[MAX_PATH], dll[MAX_PATH];
+    wchar_t *slash;
+    DWORD len;
+    HMODULE module;
+    ProbeFn probe;
+    char result[256] = {0};
+    int i, ok;
+    if (enabled < 0) {
+        const char *e = getenv("GB_DLSS_LIVE_PROBE");
+        enabled = e && !strcmp(e, "1");
+    }
+    if (!enabled || attempted || !G.has3d_cur || !G.present ||
+        G.present->last_frame != G.frame || G.present->va != 0x00088000u ||
+        G.present->rw != 2560 || G.present->rh != 1440 || G.msaa != 1 ||
+        !G.present->srv || G.view_w != 3840.0f || G.view_h != 2160.0f)
+        return;
+    for (i = 0; i < GB_MAX_DEPTHS; i++) {
+        GbDepth *d = &G.depths[i];
+        if (d->srv && d->va == 0x00538000u && d->last_frame == G.frame &&
+            d->w == G.present->rw && d->h == G.present->rh) {
+            depth = d;
+            break;
+        }
+    }
+    if (!depth) return;
+    attempted = 1;
+    len = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!len || len >= MAX_PATH || !(slash = wcsrchr(dir, L'\\'))) {
+        gb_log("[DLSS-LIVE] cannot locate executable directory\n");
+        return;
+    }
+    *slash = 0;
+    if (wcslen(dir) + 20 >= MAX_PATH) {
+        gb_log("[DLSS-LIVE] bridge path too long\n");
+        return;
+    }
+    wcscpy(dll, dir);
+    wcscat(dll, L"\\gb_ngx_bridge.dll");
+    module = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                      LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) {
+        gb_log("[DLSS-LIVE] cannot load bridge: Windows error %lu\n",
+               (unsigned long)GetLastError());
+        return;
+    }
+    probe = (ProbeFn)(void *)GetProcAddress(module, "gb_ngx_live_probe");
+    if (!probe) {
+        gb_log("[DLSS-LIVE] bridge export missing\n");
+        FreeLibrary(module);
+        return;
+    }
+    gb_log("[DLSS-LIVE] evaluating frame %u using game color and depth\n", G.frame);
+    ok = probe(G.dev, G.ctx, G.present->srv, depth->srv, dir, result, sizeof result);
+    gb_log("[DLSS-LIVE] %s: %s\n", ok ? "PASS" : "FAIL", result);
+    /* Keep the loaded bridge for process lifetime; NGX has shut down. */
+}
+
 static void gb_flip(void)
 {
     ID3D11ShaderResourceView *none[4] = { NULL, NULL, NULL, NULL };
@@ -3442,6 +3509,7 @@ static void gb_flip(void)
     }
     if (!G.back_rtv || G.minimized || dropped_frame)
         goto presented;                 /* nothing to show it in: the game runs on */
+    gb_dlss_live_probe();
     show_picture();
     hr = IDXGISwapChain_Present(G.swap, G.sync, 0);
 presented:
