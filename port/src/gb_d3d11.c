@@ -3490,8 +3490,8 @@ static void gb_skin_normal_trace(const Nv2aProgramBatch *pb, uint32_t flags, uin
     gb_log("[NORMALTRACE] end capture=%u\n", count);
 }
 
-/* Count eligible GPU skin draws, not pixels or successful normal values. */
-static int gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
+/* Exact program signature shared by subdivision and the offline exporter. */
+static int gb_skin_program_matches(const Nv2aProgramBatch *pb)
 {
     static const uint32_t code[20][3]={
     {0x01a00600u,0x38001000u,0x20000000u},
@@ -3515,22 +3515,91 @@ static int gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
     {0x0097a155u,0x0555baabu,0x70a04850u},
     {0x0087601au,0xc400286au,0xf0b0e801u}
     };
-    static unsigned matched, fallback;
     unsigned i;
+    if(pb->start_slot!=0 || (pb->arrays&0x1fu)!=0x1fu) return 0;
+    for(i=0;i<20;i++) if(memcmp(&pb->program[i][1],code[i],sizeof code[i])) return 0;
+    return 1;
+}
+
+/* Count eligible GPU skin draws, not pixels or successful normal values. */
+static int gb_modern_normal_status(const Nv2aProgramBatch *pb, uint32_t flags)
+{
+    static unsigned matched, fallback;
     if (gb_material_mode!=5 || ((flags>>8)&7u)!=1u) return 0;
-    if(pb->start_slot==0 && (pb->arrays&0x18u)==0x18u) {
-        for(i=0;i<20;i++) if(memcmp(&pb->program[i][1],code[i],sizeof code[i])) break;
-        if(i==20) {
+    if(gb_skin_program_matches(pb)) {
             ++matched;
             if(matched==1 || matched%1000u==0)
                 gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
             return 1;
-        }
     }
     ++fallback;
     if(fallback==1 || fallback%1000u==0)
         gb_log("[MODERN] normal-compatible GPU skin draws=%u fallback=%u\n",matched,fallback);
     return 0;
+}
+
+/* GB_MESH_CAPTURE=1 exports one main-scene frame after the first eligible
+ * skin draw plus 120 rendered frame numbers. It stores original per-index
+ * attributes and all program constants, not generated or redistributed assets.
+ * Little-endian format: file header (8 bytes magic, u32 frame), each draw:
+ * 4 u32 (kind, primitive, count, stage0 guest offset), u64 raw texture hash,
+ * 2 float UV scales, 192 float4 constants, then count records (u32 source index, 5 float4 attrs).
+ * Bounds avoid unbounded IO. The exporter rejects truncated records. */
+static void gb_mesh_capture(const Nv2aProgramBatch *pb, uint32_t flags, uint64_t texhash,
+                            const GbTarget *t, const float su[4], const float sv[4])
+{
+    static int enabled=-1,done;
+    static unsigned start,frame,draws,total;
+    static FILE *file;
+    unsigned i,j;
+    uint32_t head[4];
+    float a[4],scale[2]={su[0],sv[0]};
+    if(enabled<0) {
+        const char *e=getenv("GB_MESH_CAPTURE");
+        enabled=e && !strcmp(e,"1");
+    }
+    if(!enabled || done) return;
+    if(file && G.frame!=frame) {
+        fclose(file); file=NULL; done=1;
+        gb_log("[MESH] capture complete: frame=%u draws=%u source indices=%u\n",frame,draws,total);
+        return;
+    }
+    if(t->va!=0x00088000u || !(flags&16u) || !gb_skin_program_matches(pb) ||
+        !pb->state->depth_test_enable || !pb->state->depth_write) return;
+    if(!start) start=G.frame+120u;
+    if(G.frame<start) return;
+    if(pb->count<3 || pb->count>65536u) return;
+    if(!file) {
+        const char *path=getenv("GB_MESH_CAPTURE_FILE");
+        if(!path || !*path) path="ai_output/character_capture.gbm";
+        file=fopen(path,"wb");
+        if(!file) { done=1; gb_log("[MESH] cannot open capture: %s\n",path); return; }
+        frame=G.frame;
+        if(fwrite("GBMESH01",1,8,file)!=8 || fwrite(&frame,4,1,file)!=1) goto fail;
+        gb_log("[MESH] capture frame=%u path=%s\n",frame,path);
+    }
+    if(draws>=512u || total+pb->count>1000000u) {
+        fclose(file); file=NULL; done=1;
+        gb_log("[MESH] capture reached safety limit: draws=%u indices=%u\n",draws,total);
+        return;
+    }
+    head[0]=(flags>>8)&7u; head[1]=pb->prim; head[2]=pb->count; head[3]=pb->ext->stage[0].offset;
+    if(fwrite(head,4,4,file)!=4 || fwrite(&texhash,8,1,file)!=1 ||
+       fwrite(scale,4,2,file)!=2 || fwrite(pb->constants,16,192,file)!=192) goto fail;
+    for(i=0;i<pb->count;i++) {
+        uint32_t idx=pb->indices[i];
+        if(fwrite(&idx,4,1,file)!=1) goto fail;
+        for(j=0;j<5;j++) {
+            nv2a_backend_fetch_attr(j,idx,a);
+            if(fwrite(a,4,4,file)!=4) goto fail;
+        }
+    }
+    ++draws; total+=pb->count;
+    if(fflush(file)) goto fail;
+    return;
+fail:
+    fclose(file); file=NULL; done=1;
+    gb_log("[MESH] write failed; capture may be incomplete\n");
 }
 
 static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
@@ -3593,6 +3662,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     G.fr_verts3d += g.tris * 3u;
     clipped = window_clip(s, rs, t, 1.0f, &clip_rect);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
+    gb_mesh_capture(pb,flags,tex0_hash,t,su,sv);
     gb_vsh_gpu_draw(&g,gb_modern_normal_status(pb,flags));
     if (rs->depth_test_enable && rs->depth_write)
         gb_dlss_trace_depth(t, d, s);
