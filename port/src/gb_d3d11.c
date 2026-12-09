@@ -3602,6 +3602,110 @@ fail:
     gb_log("[MESH] write failed; capture may be incomplete\n");
 }
 
+/* Read-only replacement identity probe. The renderer never substitutes a
+ * draw here. Compare full source streams only on sampled scene frames. */
+static struct {
+    unsigned id,kind,prim,count,hits,last_frame,frames;
+    uint64_t texture,signature;
+} gb_replace_keys[512];
+static unsigned gb_replace_n;
+static int gb_replace_loaded;
+static void gb_replace_load_keys(void)
+{
+    const char *path=getenv("GB_REPLACEMENT_KEYS");
+    FILE *f;
+    char line[256],extra;
+    unsigned id,kind,prim,count,i;
+    unsigned long long texture,signature;
+    gb_replace_loaded=1;
+    if(!path || !*path) return;
+    f=fopen(path,"r");
+    if(!f) { gb_log("[REPLACEMENT] cannot open key registry\n"); return; }
+    if(!fgets(line,sizeof line,f) || strcmp(line,"GBKEYS01\n")) goto invalid;
+    while(fgets(line,sizeof line,f)) {
+        if(gb_replace_n>=512u ||
+           sscanf(line,"%u %u %u %u %llx %llx %c",&id,&kind,&prim,&count,&texture,&signature,&extra)!=6 ||
+           id!=gb_replace_n || kind>5u || prim<5u || prim>10u || count<3u || count>65536u) goto invalid;
+        for(i=0;i<gb_replace_n;i++)
+            if(gb_replace_keys[i].signature==(uint64_t)signature &&
+               gb_replace_keys[i].texture==(uint64_t)texture &&
+               gb_replace_keys[i].count==count && gb_replace_keys[i].prim==prim &&
+               gb_replace_keys[i].kind==kind) goto invalid;
+        gb_replace_keys[id].id=id;
+        gb_replace_keys[id].kind=kind; gb_replace_keys[id].prim=prim;
+        gb_replace_keys[id].count=count; gb_replace_keys[id].texture=(uint64_t)texture;
+        gb_replace_keys[id].signature=(uint64_t)signature;
+        ++gb_replace_n;
+    }
+    if(ferror(f) || !gb_replace_n) goto invalid;
+    fclose(f);
+    gb_log("[REPLACEMENT] loaded %u exact draw keys; read-only validation\n",gb_replace_n);
+    return;
+invalid:
+    fclose(f); gb_replace_n=0;
+    gb_log("[REPLACEMENT] rejected malformed or ambiguous registry\n");
+}
+
+static uint64_t gb_replace_hash(uint64_t h,const void *ptr,size_t n)
+{
+    const unsigned char *p=(const unsigned char *)ptr;
+    while(n--) h=(h^*p++)*0x100000001b3ull;
+    return h;
+}
+
+static void gb_replace_probe(const Nv2aProgramBatch *pb,uint32_t flags,uint64_t texhash,
+                             const GbTarget *t,const float su[4],const float sv[4])
+{
+    static unsigned candidates,matched,missed,unique,report_frame;
+    uint32_t head[3];
+    float scale[2]={su[0],sv[0]},a[4];
+    uint64_t h=0xcbf29ce484222325ull;
+    unsigned i,j,k,found=0;
+    unsigned kind=(flags>>8)&7u;
+    if(!gb_replace_loaded) gb_replace_load_keys();
+    if(!gb_replace_n || G.frame%120u || t->va!=0x00088000u || !(flags&16u) ||
+       !pb->state->depth_test_enable || !pb->state->depth_write || !gb_skin_program_matches(pb)) return;
+    if(G.frame!=report_frame && G.frame%600u==0) {
+        report_frame=G.frame;
+        gb_log("[REPLACEMENT] frame=%u matched=%u candidates=%u misses=%u keys_seen=%u/%u\n",
+               G.frame,matched,candidates,missed,unique,gb_replace_n);
+    }
+    for(i=0;i<gb_replace_n;i++)
+        if(gb_replace_keys[i].texture==texhash && gb_replace_keys[i].count==pb->count &&
+           gb_replace_keys[i].prim==pb->prim && gb_replace_keys[i].kind==kind) {found=1;break;}
+    if(!found) return;
+    ++candidates;
+    head[0]=kind; head[1]=pb->prim; head[2]=pb->count;
+    h=gb_replace_hash(h,head,sizeof head);
+    h=gb_replace_hash(h,&texhash,sizeof texhash);
+    h=gb_replace_hash(h,scale,sizeof scale);
+    for(j=0;j<pb->count;j++) {
+        uint32_t idx=pb->indices[j];
+        h=gb_replace_hash(h,&idx,sizeof idx);
+        for(k=0;k<5;k++) {
+            nv2a_backend_fetch_attr(k,idx,a);
+            h=gb_replace_hash(h,a,sizeof a);
+        }
+    }
+    for(i=0;i<gb_replace_n;i++) {
+        if(gb_replace_keys[i].texture!=texhash || gb_replace_keys[i].count!=pb->count ||
+           gb_replace_keys[i].prim!=pb->prim || gb_replace_keys[i].kind!=kind ||
+           gb_replace_keys[i].signature!=h) continue;
+        ++matched;
+        if(!gb_replace_keys[i].hits++) {
+            ++unique;
+            gb_log("[REPLACEMENT] key=%u first exact match frame=%u\n",i,G.frame);
+        }
+        if(gb_replace_keys[i].last_frame!=G.frame) {
+            gb_replace_keys[i].last_frame=G.frame;
+            if(++gb_replace_keys[i].frames==2)
+                gb_log("[REPLACEMENT] key=%u matched across multiple sampled frames\n",i);
+        }
+        return;
+    }
+    ++missed;
+}
+
 static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 {
     const Nv2aRenderState *rs = pb->state;
@@ -3663,6 +3767,7 @@ static int gb_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
     clipped = window_clip(s, rs, t, 1.0f, &clip_rect);
     pixel_and_output_state(rs, &kb, flat, srv, smp, clipped, &clip_rect, d != NULL);
     gb_mesh_capture(pb,flags,tex0_hash,t,su,sv);
+    gb_replace_probe(pb,flags,tex0_hash,t,su,sv);
     gb_vsh_gpu_draw(&g,gb_modern_normal_status(pb,flags));
     if (rs->depth_test_enable && rs->depth_write)
         gb_dlss_trace_depth(t, d, s);
